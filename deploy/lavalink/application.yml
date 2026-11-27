@@ -13,7 +13,7 @@ lavalink:
       twitch: false
       vimeo: false
       nico: false
-      http: false
+      http: true
       local: true
 
 plugins:

@@ -100,6 +100,30 @@ class TrackResults:
     unavailable: int = 0
 
 
+def _unwrap_query(query: str) -> str:
+    query = query.strip()
+    if query.startswith("<") and query.endswith(">"):
+        query = query[1:-1]
+    if re.match(r"^[\w.-]+\.[a-zA-Z]{2,}(?:[/?:#]|$)", query):
+        return f"https://{query}"
+    return query
+
+
+def direct_media_url(query: str) -> str | None:
+    query = _unwrap_query(query)
+    try:
+        url = urlsplit(query)
+    except ValueError:
+        return None
+    if url.scheme != "https" or url.hostname is None:
+        return None
+    host = url.hostname.rstrip(".")
+    domains = (*_UNSUPPORTED, "youtube.com", "youtu.be", "soundcloud.com", "bandcamp.com")
+    if any(host == domain or host.endswith(f".{domain}") for domain in domains):
+        return None
+    return query
+
+
 def source_lookups(query: str, sample_path: str) -> tuple[Lookup, ...]:
     query = query.strip()
     if not query:
@@ -111,10 +135,7 @@ def source_lookups(query: str, sample_path: str) -> tuple[Lookup, ...]:
         return (Lookup(str(path), "local", exact=True),)
 
     # Discord users may paste URL markup or a bare host. Neither is text search.
-    if query.startswith("<") and query.endswith(">"):
-        query = query[1:-1]
-    if re.match(r"^[\w.-]+\.[a-zA-Z]{2,}(?:[/?:#]|$)", query):
-        query = f"https://{query}"
+    query = _unwrap_query(query)
     try:
         url = urlsplit(query)
     except ValueError as exc:

@@ -56,10 +56,11 @@
 
 **Interfaces:** Source resolution returns an ordered list of candidates or a playlist. The Discord command adds the first candidate for `/play`. `/search` shows up to five and binds selection to the requester and originating room. An exact URL returns the resolved recording or a typed source failure.
 
-- [ ] Write tests for highest-ranked result, manual choice, preserving exact URLs, absent result, transient audio failure followed by one retry, and a failing item advancing to the next. Add a playlist test for ordered incremental import with accurate added/unavailable counts. Reject a pending import or selection arriving after a session ends.
-- [ ] Implement YouTube via the dedicated plugin plus SoundCloud and available Bandcamp entries. Verify YouTube search, direct video and playlist from the VPS. On an unhealthy provider, keep other sources usable and show a clear message for its links. Test VK and Yandex only through available free or existing access. Leave unsupported links actionable with manual title search.
-- [ ] Add Discord attachment handling with per-file and session limits and cleanup. Add public HTTPS audio and radio only when outgoing requests, redirects and manifest subrequests all enforce the public-network restriction. Test safe allowed audio, denied nonpublic destinations, cleanup on disconnect and radio without seeking. Keep credentials and signed URLs out of logs.
-- [ ] Run `python -m pytest -q`, validate Compose and record actual VPS/Discord playback results per source. Request independent review across the whole branch, fix material findings and publish the verified result on the feature branch.
+- [x] Test ranked and manual selection, exact links, absent results, one retry, failed-item advancement, ordered playlist import and stale operations after session end.
+- [x] Configure YouTube through the dedicated plugin, SoundCloud and public Bandcamp tracks. Keep provider failures independent and offer title search for unsupported services.
+- [x] Add Discord attachments, bounded temporary storage and cleanup. Relay validated public HTTPS files and direct radio through the private music endpoint. Reject manifests and verify each redirect and resolved address.
+- [x] Run the full tests, validate Compose, complete independent review and publish the final feature checkpoint.
+- [ ] Record actual playback in the test guild on the target VPS for the sample, links, search, long YouTube and SoundCloud playlists, Bandcamp, attachments and direct radio. Verify VK Music and Yandex Music only if free or existing access is available.
 
 ## Handoff checkpoint
 

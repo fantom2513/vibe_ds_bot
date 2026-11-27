@@ -8,6 +8,7 @@ from uuid import UUID
 import discord
 
 from src.bot.music.lavalink import AudioAdapter, AudioUnavailable
+from src.bot.music.media import MediaRelay
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
 from src.bot.music.sources import SourceUnavailable
 
@@ -23,11 +24,13 @@ class MusicService:
         audio: AudioAdapter,
         changed: Callable[[MusicSession], None],
         *,
+        media: MediaRelay | None = None,
         now: Callable[[], float] = monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.audio = audio
         self.changed = changed
+        self.media = media
         self.now = now
         self.sleep = sleep
         self.sessions: dict[int, MusicSession] = {}
@@ -114,7 +117,10 @@ class MusicService:
 
     def remove(self, guild_id: int, session: MusicSession) -> None:
         del self.sessions[guild_id]
-        self._epochs[guild_id] = self.epoch(guild_id) + 1
+        epoch = self.epoch(guild_id)
+        self._epochs[guild_id] = epoch + 1
+        if self.media is not None:
+            self.media.release((guild_id, epoch))
         self._cancel_idle(session)
         self._finish_recovery(session)
         session.clear()
@@ -186,6 +192,8 @@ class MusicService:
 
     async def skip(self, guild: discord.Guild, session: MusicSession, attempt: PlaybackAttempt) -> None:
         await self.audio.stop(guild)
+        if session.current is attempt:
+            self._discard_media(attempt.track)
         next_attempt = session.skip(attempt.id)
         self.changed(session)
         if next_attempt is not None:
@@ -256,6 +264,7 @@ class MusicService:
     async def _discard_failed(
         self, guild: discord.Guild, session: MusicSession, attempt: PlaybackAttempt, reason: str
     ) -> None:
+        self._discard_media(attempt.track)
         session.failed_track = attempt.track
         session.failure_reason = reason
         recovering = session.recovery_deadline is not None
@@ -271,6 +280,9 @@ class MusicService:
                 self.transport_lost(guild, session)
 
     async def track_ended(self, guild: discord.Guild, session: MusicSession, attempt_id: UUID) -> None:
+        current = session.current
+        if current is not None and current.id == attempt_id:
+            self._discard_media(current.track)
         attempt = session.complete(attempt_id, advance=session.recovery_deadline is None)
         self.changed(session)
         if attempt is not None:
@@ -278,3 +290,9 @@ class MusicService:
                 await self.play_attempt(guild, session, attempt)
             except AudioUnavailable:
                 logger.warning("Lavalink could not start the next track for guild %s", guild.id)
+
+    def _discard_media(self, track: Track) -> None:
+        if self.media is not None and track.source_url is not None:
+            media = self.media.get(track.source_url)
+            if media is not None:
+                self.media.discard(media)

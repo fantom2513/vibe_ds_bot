@@ -42,6 +42,7 @@ class MusicSession:
         self.recovery_deadline: float | None = None
         self.node_session_id: str | None = None
         self.position_ms = 0
+        self.position_attempt: tuple[UUID, str] | None = None
         self.seek_revision = 0
         self.paused = False
         self.volume = 100
@@ -114,4 +115,5 @@ class MusicSession:
         self._current = None
         self._pending.clear()
         self.position_ms = 0
+        self.position_attempt = None
         self.ended = True

@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     LAVALINK_URL: str = "http://lavalink:2333"
     LAVALINK_PASSWORD: str = Field(default="", repr=False)
     MUSIC_SAMPLE_PATH: str = ""
+    MUSIC_MEDIA_URL: str = "http://bot-api:8010"
+    MUSIC_MEDIA_PORT: int = Field(default=8010, ge=1, le=65535)
     RATE_LIMIT_ACTIONS_PER_MINUTE: int = Field(
         default=60,
         description="Макс. действий (mute/kick/move) в минуту на гильдию; 0 — без лимита",

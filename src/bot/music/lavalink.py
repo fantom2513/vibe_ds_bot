@@ -9,6 +9,7 @@ from uuid import UUID
 import aiohttp
 import discord
 
+from src.bot.music.media import MediaRelay, PreparedMedia
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
 from src.bot.music.sources import (
     SOURCE_LABELS,
@@ -39,6 +40,7 @@ class AudioAdapter(Protocol):
     async def start(self, bot: discord.Client) -> None: ...
     async def close(self) -> None: ...
     async def resolve(self, query: str, requester_id: int, *, limit: int) -> TrackResults: ...
+    async def resolve_media(self, media: PreparedMedia, requester_id: int) -> Track: ...
     async def refresh(self, track: Track) -> Track: ...
     async def connect(self, guild: discord.Guild, channel: discord.VoiceChannel) -> discord.VoiceProtocol | None: ...
     async def disconnect(self, guild: discord.Guild, connection: discord.VoiceProtocol) -> None: ...
@@ -55,10 +57,11 @@ class AudioAdapter(Protocol):
 
 
 class LavalinkAudio:
-    def __init__(self, url: str, password: str, sample_path: str = "") -> None:
+    def __init__(self, url: str, password: str, sample_path: str = "", *, media: MediaRelay | None = None) -> None:
         self._url = url
         self._password = password
         self._sample_path = sample_path
+        self._media = media
         self._session: aiohttp.ClientSession | None = None
         self._node: wavelink.Node | None = None
 
@@ -132,9 +135,33 @@ class LavalinkAudio:
             is_stream=playable.is_stream,
         )
 
+    async def resolve_media(self, media: PreparedMedia, requester_id: int) -> Track:
+        if self._media is None or self._media.get(media.url) is not media:
+            raise SourceUnavailable(media.source)
+        result = await self._load(media.url)
+        if (
+            self._media.get(media.url) is not media or isinstance(result, Playlist) or len(result) != 1
+            or result[0].source != "http" or result[0].uri != media.url
+        ):
+            raise SourceUnavailable(media.source)
+        playable = result[0]
+        stream = media.is_stream or playable.is_stream
+        return Track(
+            reference=json.dumps(playable.raw_data),
+            title=media.title,
+            source=media.source,
+            requester_id=requester_id,
+            duration_ms=None if stream else playable.length,
+            is_seekable=not stream and playable.is_seekable,
+            source_url=media.url,
+            is_stream=stream,
+        )
+
     async def refresh(self, track: Track) -> Track:
         if track.source_url is None:
             raise SourceUnavailable(track.source)
+        if self._media is not None and (media := self._media.get(track.source_url)) is not None:
+            return await self.resolve_media(media, track.requester_id)
         try:
             lookups = source_lookups(track.source_url, "")
         except UnsupportedSource as exc:

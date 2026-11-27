@@ -73,10 +73,32 @@ async def enqueue(rooms, titles=("A1", "A2")):
     return cog.service.sessions[guild.id]
 
 
+async def confirm_current_track(cog, session):
+    track = SimpleNamespace(extras=SimpleNamespace(attempt_id=str(session.current.id)))
+    await cog.on_wavelink_track_start(SimpleNamespace(player=session.connection, track=track))
+
+
+async def test_position_update_before_new_track_start_cannot_update_new_attempt(rooms):
+    bot, cog, _, _, guild, room, _, _ = rooms
+    session = await enqueue(rooms)
+    await confirm_current_track(cog, session)
+    await invoke(bot, "skip", interaction(guild, room))
+    update = SimpleNamespace(player=session.connection, connected=True, position=900)
+    async with cog.service.locks[guild.id]:
+        old_update = asyncio.create_task(cog.on_wavelink_player_update(update))
+        await asyncio.sleep(0)
+        await confirm_current_track(cog, session)
+    await old_update
+    assert session.position_ms == 0
+    await cog.on_wavelink_player_update(update)
+    assert session.position_ms == 900
+
+
 async def test_transfer_preserves_track_position_and_queue_and_replaces_idle_deadline(rooms):
     bot, cog, audio, clock, guild, room_a, room_b, listener = rooms
     session = await enqueue(rooms)
     current = session.current
+    await confirm_current_track(cog, session)
     await cog.on_wavelink_player_update(SimpleNamespace(player=session.connection, connected=True, position=420))
     await move(cog, listener, None)
     await clock.advance(600)
@@ -176,6 +198,7 @@ async def test_node_recovery_at_deadline(rooms, ready_at):
     bot, cog, audio, clock, guild, room_a, room_b, listener = rooms
     session = await enqueue(rooms)
     current, pending = session.current, session.pending
+    await confirm_current_track(cog, session)
     await cog.on_wavelink_player_update(SimpleNamespace(player=session.connection, connected=True, position=760))
     node = SimpleNamespace()
     live_id = None

@@ -17,9 +17,10 @@ from src.bot.music.lavalink import (
     event_attempt_id,
     playable_attempt_id,
 )
+from src.bot.music.media import MediaError, MediaRelay, PreparedMedia
 from src.bot.music.service import MusicService
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
-from src.bot.music.sources import SourceUnavailable, TrackResults, UnsupportedSource
+from src.bot.music.sources import SourceUnavailable, TrackResults, UnsupportedSource, direct_media_url
 from src.config.settings import get_settings
 
 if TYPE_CHECKING:
@@ -147,13 +148,15 @@ class Music(commands.Cog):
         bot: commands.Bot,
         audio: AudioAdapter,
         *,
+        media: MediaRelay | None = None,
         now: Callable[[], float] = monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.bot = bot
         self._audio = audio
+        self._media = media
         self._statuses: dict[MusicSession, StatusMessage] = {}
-        self.service = MusicService(audio, self._status_changed, now=now, sleep=sleep)
+        self.service = MusicService(audio, self._status_changed, media=media, now=now, sleep=sleep)
         self._startup_task: asyncio.Task[None] | None = None
 
     async def cog_load(self) -> None:
@@ -161,6 +164,11 @@ class Music(commands.Cog):
 
     async def _start_audio(self) -> None:
         await self.bot.wait_until_ready()
+        if self._media is not None:
+            try:
+                await self._media.start()
+            except MediaError:
+                logger.warning("Could not start the private music media relay")
         try:
             await self._audio.start(self.bot)
         except Exception as exc:
@@ -183,7 +191,11 @@ class Music(commands.Cog):
         tasks = [status.task for status in self._statuses.values() if status.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self._audio.close()
+        try:
+            await self._audio.close()
+        finally:
+            if self._media is not None:
+                await self._media.close()
 
     def _status_changed(self, session: MusicSession) -> None:
         status = self._statuses.get(session)
@@ -332,14 +344,29 @@ class Music(commands.Cog):
         except AudioUnavailable:
             return None, _AUDIO_UNAVAILABLE
 
-    @app_commands.command(name="play", description="Поставить трек или плейлист")
-    @app_commands.describe(query="Название трека или ссылка", next="Поставить следующим")
+    @app_commands.command(name="play", description="Поставить трек, плейлист, аудиофайл или радио")
+    @app_commands.describe(query="Название трека или ссылка", next="Поставить следующим", attachment="Аудиофайл")
     @app_commands.guild_only()
-    async def play(self, interaction: discord.Interaction, query: str, next: bool = False) -> None:
+    async def play(
+        self,
+        interaction: discord.Interaction,
+        query: str | None = None,
+        next: bool = False,
+        attachment: discord.Attachment | None = None,
+    ) -> None:
         request = await self._request(interaction)
         if request is None:
             return
+        query = (query or "").strip()
+        if bool(query) == (attachment is not None):
+            await interaction.response.send_message("Укажите название, ссылку или один аудиофайл.", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True)
+        url = direct_media_url(query)
+        if attachment is not None or url is not None:
+            message = await self._play_media(request, interaction, url or "", attachment, next_up=next)
+            await interaction.followup.send(message, allowed_mentions=_NO_MENTIONS)
+            return
         result, message = await self._lookup(query, interaction.user.id, limit=1)
         if result is not None:
             if result.playlist:
@@ -349,6 +376,46 @@ class Music(commands.Cog):
             else:
                 message = _NO_RESULTS
         await interaction.followup.send(message, allowed_mentions=_NO_MENTIONS)
+
+    async def _play_media(
+        self,
+        request: SessionRequest,
+        interaction: discord.Interaction,
+        url: str,
+        attachment: discord.Attachment | None,
+        *,
+        next_up: bool,
+    ) -> str:
+        if self._media is None:
+            return "Сервис аудиофайлов недоступен."
+        guild_id = request.guild.id
+        async with self.service.locks[guild_id]:
+            _, error = await self._validate(request, interaction.user)
+        if error is not None:
+            return error
+        prepared: PreparedMedia | None = None
+        track: Track | None = None
+        try:
+            prepared = await self._media.prepare((guild_id, request.epoch), url, attachment=attachment)
+            track = await self._audio.resolve_media(prepared, interaction.user.id)
+            return await self._enqueue(request, interaction, track, next_up=next_up)
+        except MediaError as exc:
+            return str(exc)
+        except SourceUnavailable:
+            if self.service.epoch(guild_id) != request.epoch:
+                return _SESSION_ENDED
+            return "Аудиосервер не смог загрузить это аудио."
+        except AudioUnavailable:
+            return _AUDIO_UNAVAILABLE
+        finally:
+            session = self.service.sessions.get(guild_id)
+            if prepared is not None and (
+                track is None or session is None or not (
+                    (session.current is not None and session.current.track is track)
+                    or any(pending is track for pending in session.pending)
+                )
+            ):
+                self._media.discard(prepared)
 
     @app_commands.command(name="search", description="Найти трек и выбрать запись")
     @app_commands.describe(query="Исполнитель и название трека")
@@ -573,6 +640,19 @@ class Music(commands.Cog):
             await self.service.track_ended(guild, session, attempt_id)
 
     @commands.Cog.listener()
+    async def on_wavelink_track_start(self, payload: "wavelink.TrackStartEventPayload") -> None:
+        player = payload.player
+        if player is None or player.guild is None:
+            return
+        session = self.service.sessions.get(player.guild.id)
+        if session is None or session.connection is not player or session.current is None:
+            return
+        attempt_id = playable_attempt_id(payload.track)
+        node_id = self._audio.node_session_id(player)
+        if attempt_id == session.current.id and node_id is not None:
+            session.position_attempt = attempt_id, node_id
+
+    @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: "wavelink.TrackEndEventPayload") -> None:
         if payload.player is None or payload.player.guild is None or payload.reason in {"cleanup", "replaced"}:
             return
@@ -609,6 +689,7 @@ class Music(commands.Cog):
         if session is None or session.connection is not player:
             return
         attempt = session.current
+        confirmed = session.position_attempt
         seek_revision = session.seek_revision
         async with self.service.locks[guild.id]:
             if self.service.sessions.get(guild.id) is not session or not await self.service.synchronize(guild, session):
@@ -617,7 +698,13 @@ class Music(commands.Cog):
                 self.service.transport_lost(guild, session)
             elif session.recovery_deadline is not None:
                 await self.service.recover(guild, session)
-            elif attempt is not None and session.current is attempt and session.seek_revision == seek_revision:
+            elif (
+                attempt is not None
+                and session.current is attempt
+                and session.seek_revision == seek_revision
+                and confirmed is not None
+                and confirmed == (attempt.id, self._audio.node_session_id(player))
+            ):
                 session.position_ms = position
 
     @commands.Cog.listener()
@@ -683,5 +770,6 @@ class Music(commands.Cog):
 
 async def setup(bot: commands.Bot) -> None:
     settings = get_settings()
-    audio = LavalinkAudio(settings.LAVALINK_URL, settings.LAVALINK_PASSWORD, settings.MUSIC_SAMPLE_PATH)
-    await bot.add_cog(Music(bot, audio))
+    media = MediaRelay(settings.MUSIC_MEDIA_URL, settings.MUSIC_MEDIA_PORT)
+    audio = LavalinkAudio(settings.LAVALINK_URL, settings.LAVALINK_PASSWORD, settings.MUSIC_SAMPLE_PATH, media=media)
+    await bot.add_cog(Music(bot, audio, media=media))
