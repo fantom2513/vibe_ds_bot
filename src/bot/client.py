@@ -11,6 +11,8 @@ from discord.ext import commands
 # Типы для атрибутов, которые задаются при старте приложения
 import asyncpg
 
+from src.config.settings import get_settings
+
 
 class VoiceBot(commands.Bot):
     """
@@ -35,6 +37,8 @@ class VoiceBot(commands.Bot):
         """Загрузка cogs при старте."""
         await self.load_extension("src.bot.cogs.voice_manager")
         await self.load_extension("src.bot.cogs.admin_commands")
+        if get_settings().MUSIC_ENABLED:
+            await self.load_extension("src.bot.cogs.music")
 
     async def on_ready(self) -> None:
         """Логирование имени бота и количества гильдий; синхронизация slash-команд с гильдией."""

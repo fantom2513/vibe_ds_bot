@@ -1,6 +1,7 @@
 """
 Тест on_voice_state_update: вызываются tracker.start_session или end_session (мок трекера), без исключений.
 """
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -84,3 +85,18 @@ async def test_voice_state_update_no_exception_when_pool_or_tracker_missing(mock
 
     # Не должно быть исключения; start_session не вызывается (нет tracker)
     assert bot.tracker is None
+
+
+@pytest.mark.asyncio
+async def test_own_voice_move_is_ignored(mock_member, mock_bot_with_tracker):
+    mock_bot_with_tracker.user = SimpleNamespace(id=mock_member.id)
+    mock_bot_with_tracker.stacking_detector = MagicMock()
+    cog = VoiceManager(mock_bot_with_tracker)
+
+    await cog.on_voice_state_update(
+        mock_member, SimpleNamespace(channel=MagicMock()), SimpleNamespace(channel=MagicMock())
+    )
+
+    mock_bot_with_tracker.tracker.start_session.assert_not_called()
+    mock_bot_with_tracker.tracker.end_session.assert_not_called()
+    mock_bot_with_tracker.stacking_detector.check_and_move.assert_not_called()

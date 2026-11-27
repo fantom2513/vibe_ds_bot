@@ -1,0 +1,14 @@
+server:
+  port: 2333
+
+lavalink:
+  server:
+    sources:
+      youtube: false
+      bandcamp: false
+      soundcloud: true
+      twitch: false
+      vimeo: false
+      nico: false
+      http: false
+      local: true
