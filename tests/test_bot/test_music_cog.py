@@ -10,10 +10,17 @@ from src.bot.music.lavalink import AudioUnavailable, UnsupportedSource, source_q
 from src.bot.music.session import Track
 
 
-def interaction(guild, channel):
+def interaction(guild, channel, *, text_channel=None, user_id=42):
+    if not hasattr(guild, "me"):
+        guild.me = SimpleNamespace(id=99, bot=True, guild=guild, voice=SimpleNamespace(channel=None))
+        guild.voice_client = None
+    user = SimpleNamespace(id=user_id, bot=False, guild=guild, voice=SimpleNamespace(channel=channel))
+    if channel is not None and not hasattr(channel, "members"):
+        channel.members = [user]
     return SimpleNamespace(
+        channel=text_channel,
         guild=guild,
-        user=SimpleNamespace(id=42, voice=SimpleNamespace(channel=channel)),
+        user=user,
         response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
@@ -25,6 +32,18 @@ async def invoke(bot, name, request, **kwargs):
     await command.callback(command.binding, request, **kwargs)
 
 
+async def connect(guild, channel):
+    guild.voice_client = SimpleNamespace(guild=guild, channel=channel)
+    guild.me.voice.channel = channel
+    return guild.voice_client
+
+
+async def disconnect(guild, connection):
+    assert guild.voice_client is connection
+    guild.voice_client = None
+    guild.me.voice.channel = None
+
+
 @pytest.fixture
 async def music_bot():
     async with VoiceBot() as bot:
@@ -34,8 +53,14 @@ async def music_bot():
             resolve=AsyncMock(
                 side_effect=lambda query, requester: Track(query, query, "SoundCloud", requester, 1, True)
             ),
-            connect=AsyncMock(return_value=object()),
-            disconnect=AsyncMock(),
+            connect=AsyncMock(side_effect=connect),
+            disconnect=AsyncMock(side_effect=disconnect),
+            node_session_id=lambda connection: "node-session",
+            owns_node=lambda node: True,
+            recover=AsyncMock(return_value=None),
+            pause=AsyncMock(),
+            volume=AsyncMock(),
+            seek=AsyncMock(),
             play=AsyncMock(),
             stop=AsyncMock(),
         )
@@ -183,11 +208,13 @@ async def test_first_play_when_requester_moves_during_connect(music_bot, opened_
     request = interaction(guild, original)
     connection = object() if opened_connection else None
 
-    async def connect(guild, channel):
+    async def connect_during_move(guild, channel):
+        guild.voice_client = connection
+        guild.me.voice.channel = channel
         request.user.voice.channel = destination
         return connection
 
-    audio.connect.side_effect = connect
+    audio.connect.side_effect = connect_during_move
     await invoke(bot, "play", request, query="First")
 
     assert "сменили голосовой канал" in request.followup.send.await_args.args[0]
@@ -197,7 +224,7 @@ async def test_first_play_when_requester_moves_during_connect(music_bot, opened_
         audio.disconnect.assert_not_awaited()
     audio.play.assert_not_awaited()
 
-    audio.connect.side_effect = None
+    audio.connect.side_effect = connect
     await invoke(bot, "play", interaction(guild, destination), query="Second")
     audio.connect.assert_awaited_with(guild, destination)
     assert audio.play.await_args.args[1].track.title == "Second"

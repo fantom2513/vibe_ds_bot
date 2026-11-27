@@ -31,11 +31,12 @@
 
 **Interfaces:** `Track(reference: str, title: str, source: str, requester_id: int, duration_ms: int | None, is_seekable: bool)`; `MusicSession(channel_id: int)` with `enqueue(track: Track, *, next_up: bool = False) -> None`, `start_next() -> PlaybackAttempt | None`, `complete(attempt_id: UUID) -> PlaybackAttempt | None`, `skip(attempt_id: UUID) -> PlaybackAttempt | None` and `pending: tuple[Track, ...]`. `PlaybackAttempt(id: UUID, track: Track)`. The service serializes session mutations per guild. The adapter sends the attempt ID in track user data and reads it from playback events.
 
-- [ ] Write and run `test_skip_and_late_end_advance_once`. Enqueue A, B and C, start A, skip A, deliver A's completion event. Assert B starts, the old event yields no new attempt and C is still queued. Expect failure before adding the session.
-- [ ] Implement the session and rerun `python -m pytest tests/test_bot/test_music_session.py -q`. Expect green.
-- [ ] Write and run cog tests for `/play`, `/queue` and `/skip` through a fake audio adapter. Assert first play connects to caller's room, second play queues, foreign room commands leave playback intact and an unavailable audio node returns an explanation. Expect failure before wiring the cog.
-- [ ] Load the music extension behind `MUSIC_ENABLED` defaulting to false. Deploy Lavalink as an opt-in Compose service with no host port and no dependency from bot/API startup. Configure the private endpoint and password through environment variables. Use a supported DAVE version of Wavelink, refresh the existing dependency lock, and connect after gateway startup. Begin with SoundCloud and an operator-approved sample file.
-- [ ] Run `python -m pytest tests/test_bot/test_music_session.py tests/test_bot/test_music_cog.py -q` and `docker compose config --quiet`. Expect passing tests and valid Compose. Commit the slice and publish a checkpoint. Run an audible sample and a SoundCloud link in a test guild when the VPS and Discord access are available.
+- [x] Write and run `test_skip_and_late_end_advance_once`. Enqueue A, B and C, start A, skip A, deliver A's completion event. Assert B starts, the old event yields no new attempt and C is still queued. Expect failure before adding the session.
+- [x] Implement the session and rerun `python -m pytest tests/test_bot/test_music_session.py -q`. Expect green.
+- [x] Write and run cog tests for `/play`, `/queue` and `/skip` through a fake audio adapter. Assert first play connects to caller's room, second play queues, foreign room commands leave playback intact and an unavailable audio node returns an explanation. Expect failure before wiring the cog.
+- [x] Load the music extension behind `MUSIC_ENABLED` defaulting to false. Deploy Lavalink as an opt-in Compose service with no host port and no dependency from bot/API startup. Configure the private endpoint and password through environment variables. Use a supported DAVE version of Wavelink, refresh the existing dependency lock, and connect after gateway startup. Begin with SoundCloud and an operator-approved sample file.
+- [x] Run the focused music tests and validate Compose with and without the music profile. Publish the reviewed slice.
+- [ ] Play the operator-approved sample and a SoundCloud link in the test guild on the target VPS.
 
 ## 2. Session lifecycle and Discord controls
 
@@ -43,10 +44,11 @@
 
 **Interfaces:** The service identifies each session separately from its guild and binds each asynchronous operation to the session and, where applicable, the playback attempt. Discord voice events tell the service the bot's current room and listener presence. A Discord disconnect confirmed by removal from voice ends the session. A temporary transport loss with voice membership retained starts recovery.
 
-- [ ] Write tests for room transfer from A to B with A1 playing and A2 queued, return before 900 seconds, no return through 900 seconds, transport recovery at 119 seconds, timeout at 120 seconds, explicit disconnect, `/stop` by an ordinary listener and a stale callback after a new session starts. Assert current track, position and queue stay intact on transfer or successful recovery. Assert terminal events clear state. Use a controlled clock.
-- [ ] Implement the transitions and same-room revalidation after asynchronous loads, timers and button callbacks. A moved session must count listeners in its new room and ignore stale deadlines. Explicit stop or loss of bot membership cancels recovery.
-- [ ] Add tests and commands for `/join`, `/stop`, `/pause`, `/resume`, `/volume`, `/seek` and `/play next:true`. Here `/resume` unpauses an active player. Reflect the state in one message with pause/skip/queue buttons. Assert `/join` in B reports A while a session is active in A. Add a regression test that bot moves do not enter existing user tracking and moderation paths.
-- [ ] Run `python -m pytest tests/test_bot -q`. Expect green. Verify native transfers, reconnects and buttons in a test guild, then commit and publish a checkpoint.
+- [x] Write tests for room transfer from A to B with A1 playing and A2 queued, return before 900 seconds, no return through 900 seconds, transport recovery at 119 seconds, timeout at 120 seconds, explicit disconnect, `/stop` by an ordinary listener and a stale callback after a new session starts. Assert current track, position and queue stay intact on transfer or successful recovery. Assert terminal events clear state. Use a controlled clock.
+- [x] Implement the transitions and same-room revalidation after asynchronous loads, timers and button callbacks. A moved session must count listeners in its new room and ignore stale deadlines. Explicit stop or loss of bot membership cancels recovery.
+- [x] Add tests and commands for `/join`, `/stop`, `/pause`, `/resume`, `/volume`, `/seek` and `/play next:true`. Here `/resume` unpauses an active player. Reflect the state in one message with pause/skip/queue buttons. Assert `/join` in B reports A while a session is active in A. Add a regression test that bot moves do not enter existing user tracking and moderation paths.
+- [x] Run the bot test suite and publish the reviewed checkpoint.
+- [ ] Verify native transfers, reconnects and buttons in the test guild.
 
 ## 3. Search, additional sources, and production checks
 
