@@ -8,7 +8,8 @@ from uuid import UUID
 import discord
 
 from src.bot.music.lavalink import AudioAdapter, AudioUnavailable
-from src.bot.music.session import MusicSession, PlaybackAttempt
+from src.bot.music.session import MusicSession, PlaybackAttempt, Track
+from src.bot.music.sources import SourceUnavailable
 
 logger = logging.getLogger(__name__)
 IDLE_TIMEOUT = 900
@@ -145,7 +146,7 @@ class MusicService:
             await self.end(guild, session)
             return
         room = self.current_room(guild)
-        if room is None:
+        if room is None or (session.current is not None and session.current.id == session.retrying):
             return
         try:
             async with asyncio.timeout(remaining):
@@ -189,6 +190,85 @@ class MusicService:
         self.changed(session)
         if next_attempt is not None:
             await self.play_attempt(guild, session, next_attempt)
+
+    async def track_failed(
+        self, guild: discord.Guild, attempt_id: UUID, *, retry: bool = True, reason: str = "Ошибка воспроизведения"
+    ) -> None:
+        async with self.locks[guild.id]:
+            session = self.sessions.get(guild.id)
+            attempt = session.current if session is not None else None
+            if attempt is None or attempt.id != attempt_id or session.retrying == attempt_id:
+                return
+            if not await self.synchronize(guild, session):
+                return
+            if not retry or attempt.retried or attempt.track.source_url is None:
+                await self._discard_failed(guild, session, attempt, reason)
+                return
+            session.retrying = attempt_id
+
+        transport_lost = False
+        try:
+            refreshed = await self.audio.refresh(attempt.track)
+        except SourceUnavailable:
+            refreshed = None
+        except AudioUnavailable:
+            refreshed = None
+            transport_lost = True
+        except asyncio.CancelledError:
+            async with self.locks[guild.id]:
+                if session.retrying == attempt_id:
+                    session.retrying = None
+            raise
+
+        async with self.locks[guild.id]:
+            if session.retrying == attempt_id:
+                session.retrying = None
+            if (
+                self.sessions.get(guild.id) is session
+                and session.current is attempt
+                and await self.synchronize(guild, session)
+            ):
+                if transport_lost:
+                    # Recovery must not adopt the remote attempt that has already failed.
+                    session.restart_current()
+                    self.transport_lost(guild, session)
+                else:
+                    await self._restart_failed(guild, session, attempt, refreshed, reason)
+
+    async def _restart_failed(
+        self, guild: discord.Guild, session: MusicSession, attempt: PlaybackAttempt, refreshed: Track | None, reason: str
+    ) -> None:
+        if refreshed is None:
+            await self._discard_failed(guild, session, attempt, reason)
+            return
+        position = session.position_ms
+        replacement = session.retry_current(refreshed)
+        if session.recovery_deadline is not None:
+            session.position_ms = position
+        else:
+            try:
+                await self.audio.play(guild, replacement)
+            except AudioUnavailable:
+                session.position_ms = position
+                self.transport_lost(guild, session)
+        self.changed(session)
+
+    async def _discard_failed(
+        self, guild: discord.Guild, session: MusicSession, attempt: PlaybackAttempt, reason: str
+    ) -> None:
+        session.failed_track = attempt.track
+        session.failure_reason = reason
+        recovering = session.recovery_deadline is not None
+        replacement = session.complete(attempt.id, advance=not recovering)
+        self.changed(session)
+        if not recovering:
+            try:
+                if replacement is None:
+                    await self.audio.stop(guild)
+                else:
+                    await self.play_attempt(guild, session, replacement)
+            except AudioUnavailable:
+                self.transport_lost(guild, session)
 
     async def track_ended(self, guild: discord.Guild, session: MusicSession, attempt_id: UUID) -> None:
         attempt = session.complete(attempt_id, advance=session.recovery_deadline is None)

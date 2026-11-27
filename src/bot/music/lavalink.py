@@ -1,18 +1,27 @@
 import asyncio
 import json
 import logging
-import re
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from functools import lru_cache
-from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Protocol, TypeVar
-from urllib.parse import urlsplit
 from uuid import UUID
 
 import aiohttp
 import discord
 
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
+from src.bot.music.sources import (
+    SOURCE_LABELS,
+    Candidate,
+    Lookup,
+    Playable,
+    Playlist,
+    SourceUnavailable,
+    TrackResults,
+    UnsupportedSource,
+    find_sources,
+    source_lookups,
+)
 
 if TYPE_CHECKING:
     import wavelink
@@ -20,26 +29,17 @@ if TYPE_CHECKING:
 
 _Result = TypeVar("_Result")
 logger = logging.getLogger(__name__)
-_SAMPLE_ROOT = PurePosixPath("/opt/Lavalink/samples")
-_SOUNDCLOUD_TRACK = re.compile(r"/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/?")
 
 
 class AudioUnavailable(Exception):
     pass
 
 
-class UnsupportedSource(Exception):
-    pass
-
-
-class SourceUnavailable(Exception):
-    pass
-
-
 class AudioAdapter(Protocol):
     async def start(self, bot: discord.Client) -> None: ...
     async def close(self) -> None: ...
-    async def resolve(self, query: str, requester_id: int) -> Track | None: ...
+    async def resolve(self, query: str, requester_id: int, *, limit: int) -> TrackResults: ...
+    async def refresh(self, track: Track) -> Track: ...
     async def connect(self, guild: discord.Guild, channel: discord.VoiceChannel) -> discord.VoiceProtocol | None: ...
     async def disconnect(self, guild: discord.Guild, connection: discord.VoiceProtocol) -> None: ...
     async def play(self, guild: discord.Guild, attempt: PlaybackAttempt) -> None: ...
@@ -52,31 +52,6 @@ class AudioAdapter(Protocol):
     async def recover(
         self, guild: discord.Guild, room: discord.VoiceChannel, session: MusicSession
     ) -> str | None: ...
-
-
-def source_query(query: str, sample_path: str) -> tuple[str, str, bool]:
-    query = query.strip()
-    if query.casefold() == "sample":
-        path = PurePosixPath(sample_path)
-        if _SAMPLE_ROOT not in path.parents or ".." in path.parts:
-            raise UnsupportedSource
-        return str(path), "local", True
-
-    try:
-        url = urlsplit(query)
-    except ValueError as exc:
-        raise UnsupportedSource from exc
-
-    if url.netloc or "://" in query or url.scheme in {"http", "https", "file"}:
-        if (
-            url.scheme == "https"
-            and url.netloc.lower() in {"soundcloud.com", "www.soundcloud.com"}
-            and _SOUNDCLOUD_TRACK.fullmatch(url.path)
-            and not url.path.startswith(("/sets/", "/redirect/"))
-        ):
-            return f"https://soundcloud.com{url.path.rstrip('/')}", "soundcloud", True
-        raise UnsupportedSource
-    return f"scsearch:{query}", "soundcloud", False
 
 
 class LavalinkAudio:
@@ -130,34 +105,59 @@ class LavalinkAudio:
             raise AudioUnavailable
         return self._node
 
-    async def resolve(self, query: str, requester_id: int) -> Track | None:
+    async def resolve(self, query: str, requester_id: int, *, limit: int) -> TrackResults:
+        return await self._resolve_lookups(source_lookups(query, self._sample_path), requester_id, limit=limit)
+
+    async def _resolve_lookups(self, lookups: Sequence[Lookup], requester_id: int, *, limit: int) -> TrackResults:
+        results = await find_sources(lookups, self._load, limit=limit)
+        tracks = tuple(self._to_track(candidate, requester_id) for candidate in results.candidates)
+        return TrackResults(tracks, results.playlist, results.unavailable)
+
+    @staticmethod
+    def _to_track(candidate: Candidate, requester_id: int) -> Track:
+        playable, lookup = candidate.playable, candidate.lookup
+        raw = playable.raw_data
+        plugin_info = raw.get("pluginInfo")
+        version = plugin_info.get("version") if isinstance(plugin_info, dict) else None
+        return Track(
+            reference=json.dumps(raw),
+            title=playable.title,
+            source=SOURCE_LABELS[lookup.source],
+            requester_id=requester_id,
+            duration_ms=None if playable.is_stream else playable.length,
+            is_seekable=playable.is_seekable,
+            source_url=lookup.value if lookup.source != "local" else None,
+            artist=playable.author or None,
+            version=version if isinstance(version, str) else None,
+            is_stream=playable.is_stream,
+        )
+
+    async def refresh(self, track: Track) -> Track:
+        if track.source_url is None:
+            raise SourceUnavailable(track.source)
+        try:
+            lookups = source_lookups(track.source_url, "")
+        except UnsupportedSource as exc:
+            raise SourceUnavailable(track.source) from exc
+        if len(lookups) != 1 or not lookups[0].exact or lookups[0].playlist:
+            raise SourceUnavailable(track.source)
+        result = await self._resolve_lookups(lookups, track.requester_id, limit=1)
+        return result.tracks[0]
+
+    async def _load(self, identifier: str) -> Sequence[Playable] | Playlist:
         node = self._connected_node()
-        lookup, source, exact = source_query(query, self._sample_path)
 
         import wavelink
 
         try:
-            results = await wavelink.Pool.fetch_tracks(lookup, node=node)
+            result = await wavelink.Pool.fetch_tracks(identifier, node=node)
         except wavelink.LavalinkLoadException as exc:
-            raise SourceUnavailable from exc
+            raise SourceUnavailable() from exc
         except (wavelink.WavelinkException, aiohttp.ClientError, TimeoutError) as exc:
             raise AudioUnavailable from exc
-
-        if isinstance(results, wavelink.Playlist) or not results:
-            return None
-        if exact and len(results) != 1:
-            return None
-        result = results[0]
-        if result.source != source:
-            return None
-        return Track(
-            reference=json.dumps(result.raw_data),
-            title=result.title,
-            source="SoundCloud" if source == "soundcloud" else "Локальный файл",
-            requester_id=requester_id,
-            duration_ms=None if result.is_stream else result.length,
-            is_seekable=result.is_seekable,
-        )
+        if isinstance(result, wavelink.Playlist):
+            return Playlist(result.tracks)
+        return result
 
     async def connect(self, guild: discord.Guild, channel: discord.VoiceChannel) -> discord.VoiceProtocol | None:
         node = self._connected_node()

@@ -17,12 +17,17 @@ class Track:
     requester_id: int
     duration_ms: int | None
     is_seekable: bool
+    source_url: str | None = None
+    artist: str | None = None
+    version: str | None = None
+    is_stream: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class PlaybackAttempt:
     id: UUID
     track: Track
+    retried: bool = False
 
 
 class MusicSession:
@@ -41,6 +46,9 @@ class MusicSession:
         self.paused = False
         self.volume = 100
         self.ended = False
+        self.retrying: UUID | None = None
+        self.failed_track: Track | None = None
+        self.failure_reason = ""
         self._pending: deque[Track] = deque()
         self._current: PlaybackAttempt | None = None
 
@@ -57,6 +65,14 @@ class MusicSession:
             self._pending.appendleft(track)
         else:
             self._pending.append(track)
+
+    def enqueue_batch(self, tracks: tuple[Track, ...], *, next_up: bool, after: Track | None) -> None:
+        if not next_up:
+            self._pending.extend(tracks)
+            return
+        position = next((index + 1 for index, track in enumerate(self._pending) if track is after), 0)
+        for offset, track in enumerate(tracks):
+            self._pending.insert(position + offset, track)
 
     def start_next(self) -> PlaybackAttempt | None:
         if self._current is not None or not self._pending:
@@ -79,9 +95,14 @@ class MusicSession:
 
     def restart_current(self) -> PlaybackAttempt | None:
         if self._current is not None:
-            self._current = PlaybackAttempt(uuid4(), self._current.track)
+            self._current = PlaybackAttempt(uuid4(), self._current.track, self._current.retried)
             return self._current
         return self.start_next()
+
+    def retry_current(self, track: Track) -> PlaybackAttempt:
+        self.position_ms = 0
+        self._current = PlaybackAttempt(uuid4(), track, retried=True)
+        return self._current
 
     def requeue_current(self, attempt_id: UUID) -> None:
         if self._current is not None and self._current.id == attempt_id:

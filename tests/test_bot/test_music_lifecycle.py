@@ -7,6 +7,7 @@ import pytest
 
 from src.bot.music.lavalink import LavalinkAudio, _player_type
 from src.bot.music.session import MusicSession, Track
+from src.bot.music.sources import TrackResults
 from tests.test_bot import test_music_cog
 from tests.test_bot.test_music_cog import interaction, invoke
 
@@ -146,10 +147,10 @@ async def test_bot_room_round_trip_under_guild_lock_invalidates_pending_play(roo
     resolved = asyncio.Event()
     original_resolve = audio.resolve.side_effect
 
-    async def resolve(query, requester):
+    async def resolve(query, requester, *, limit):
         searching.set()
         await resolved.wait()
-        return original_resolve(query, requester)
+        return original_resolve(query, requester, limit=limit)
 
     audio.resolve.side_effect = resolve
     request = interaction(guild, room_a)
@@ -233,11 +234,11 @@ async def test_lookup_cannot_enter_replacement_session(rooms, begin_empty):
     resolved = asyncio.Event()
     original_resolve = audio.resolve.side_effect
 
-    async def resolve(query, requester):
+    async def resolve(query, requester, *, limit):
         if query == "late":
             searching.set()
             await resolved.wait()
-        return original_resolve(query, requester)
+        return original_resolve(query, requester, limit=limit)
 
     audio.resolve.side_effect = resolve
     late = interaction(guild, room_a)
@@ -260,9 +261,9 @@ async def test_lookup_and_deferred_button_revalidate_after_transfer(rooms):
     session = await enqueue(rooms)
     original = audio.resolve.side_effect
 
-    async def resolve(query, requester):
+    async def resolve(query, requester, *, limit):
         await move(cog, guild.me, room_b)
-        return original(query, requester)
+        return original(query, requester, limit=limit)
 
     audio.resolve.side_effect = resolve
     request = interaction(guild, room_a)
@@ -291,7 +292,7 @@ async def test_slash_commands_and_single_status_controls(rooms):
     status = cog._statuses[session]
     await status.task
 
-    audio.resolve.side_effect = lambda query, requester: Track(query, query, "SoundCloud", requester, 9000, True)
+    audio.resolve.side_effect = lambda query, requester, *, limit: TrackResults((Track(query, query, "SoundCloud", requester, 9000, True),))
     for title in ("A1", "A2", "A3"):
         await invoke(bot, "play", request, query=title, next=(title == "A3"))
     assert [track.title for track in session.pending] == ["A3", "A2"]
@@ -340,7 +341,7 @@ async def test_slash_commands_and_single_status_controls(rooms):
 
 async def test_seek_rejects_radio(rooms):
     bot, cog, audio, clock, guild, room_a, room_b, listener = rooms
-    audio.resolve.side_effect = lambda query, requester: Track(query, query, "radio", requester, None, False)
+    audio.resolve.side_effect = lambda query, requester, *, limit: TrackResults((Track(query, query, "radio", requester, None, False),))
     await enqueue(rooms, ["live"])
     request = interaction(guild, room_a)
     await invoke(bot, "seek", request, seconds=1)

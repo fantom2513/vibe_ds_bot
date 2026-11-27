@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -14,12 +14,12 @@ from src.bot.music.lavalink import (
     AudioAdapter,
     AudioUnavailable,
     LavalinkAudio,
-    SourceUnavailable,
-    UnsupportedSource,
     event_attempt_id,
+    playable_attempt_id,
 )
 from src.bot.music.service import MusicService
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
+from src.bot.music.sources import SourceUnavailable, TrackResults, UnsupportedSource
 from src.config.settings import get_settings
 
 if TYPE_CHECKING:
@@ -33,6 +33,8 @@ _NO_ROOM = "Войдите в голосовой канал, чтобы упра
 _NO_TRACK = "Сейчас ничего не играет."
 _SESSION_ENDED = "Музыкальная сессия завершилась. Повторите команду."
 _MOVED = "Вы или бот сменили голосовой канал. Повторите команду в текущем канале."
+_NO_RESULTS = "Трек не найден."
+_PLAYLIST_BATCH_SIZE = 25
 _NO_MENTIONS = discord.AllowedMentions.none()
 
 
@@ -85,6 +87,58 @@ class MusicControls(discord.ui.View):
     @discord.ui.button(label="Очередь", style=discord.ButtonStyle.secondary)
     async def queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._button(interaction, self.session, None, "queue")
+
+
+def search_description(track: Track) -> str:
+    duration = None
+    if track.is_stream:
+        duration = "Прямой эфир"
+    elif track.duration_ms is not None:
+        hours, seconds = divmod(track.duration_ms // 1000, 3600)
+        minutes, seconds = divmod(seconds, 60)
+        duration = f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+    separator = " · "
+    details = separator.join(value for value in (duration, track.source) if value)
+    metadata = [" ".join(value.split()) for value in (track.artist, track.version) if value and value.strip()]
+    if metadata:
+        budget = (100 - len(details)) // len(metadata) - len(separator)
+        details = separator.join([*(value[:budget].rstrip() for value in metadata), details])
+    return details
+
+
+class SearchChoices(discord.ui.View):
+    def __init__(self, cog: "Music", request: SessionRequest, requester_id: int, tracks: tuple[Track, ...]) -> None:
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.request = request
+        self.requester_id = requester_id
+        self.tracks = tracks
+        self.select = discord.ui.Select(
+            placeholder="Выберите трек",
+            options=[
+                discord.SelectOption(
+                    label=" ".join(track.title.split())[:100] or "Без названия",
+                    description=search_description(track),
+                    value=str(index),
+                )
+                for index, track in enumerate(tracks)
+            ],
+        )
+        self.select.callback = self.choose
+        self.add_item(self.select)
+
+    async def choose(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.requester_id or getattr(interaction.guild, "id", None) != self.request.guild.id:
+            await interaction.response.send_message("Выбрать трек может только автор поиска.", ephemeral=True)
+            return
+        if self.is_finished():
+            await interaction.response.send_message("Этот выбор уже недоступен.", ephemeral=True)
+            return
+        track = self.tracks[int(self.select.values[0])]
+        self.stop()
+        await interaction.response.edit_message(view=None)
+        message = await self.cog._enqueue(self.request, interaction, track, next_up=False)
+        await interaction.followup.send(message, ephemeral=True, allowed_mentions=_NO_MENTIONS)
 
 
 class Music(commands.Cog):
@@ -169,6 +223,8 @@ class Music(commands.Cog):
                     text.append(f"Следующий трек — **{track_label(pending[0])}**.")
                 if session.recovery_deadline is not None:
                     text.append(_RECOVERING)
+                if session.failed_track is not None:
+                    text.append(f"{session.failure_reason} — **{track_label(session.failed_track)}**.")
                 content = "\n".join(text)
                 if status.message is not None:
                     try:
@@ -262,29 +318,92 @@ class Music(commands.Cog):
                 message = f"Музыкальный бот в <#{session.channel_id}>."
         await interaction.followup.send(message, allowed_mentions=_NO_MENTIONS)
 
-    @app_commands.command(name="play", description="Поставить трек из SoundCloud")
-    @app_commands.describe(query="Название трека или ссылка на трек SoundCloud", next="Поставить трек следующим")
+    async def _lookup(self, query: str, requester_id: int, *, limit: int) -> tuple[TrackResults | None, str | None]:
+        try:
+            return await self._audio.resolve(query, requester_id, limit=limit), None
+        except UnsupportedSource as exc:
+            if exc.provider:
+                return None, f"Ссылка {exc.provider} не поддерживается. Введите имя исполнителя и название трека."
+            return None, "Введите название трека или используйте ссылку YouTube, SoundCloud или Bandcamp."
+        except SourceUnavailable as exc:
+            if exc.provider:
+                return None, f"{exc.provider} не смог загрузить запись по этой ссылке."
+            return None, "Источники не смогли завершить поиск. Попробуйте ещё раз позже."
+        except AudioUnavailable:
+            return None, _AUDIO_UNAVAILABLE
+
+    @app_commands.command(name="play", description="Поставить трек или плейлист")
+    @app_commands.describe(query="Название трека или ссылка", next="Поставить следующим")
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, query: str, next: bool = False) -> None:
         request = await self._request(interaction)
         if request is None:
             return
-
         await interaction.response.defer(ephemeral=True)
-        try:
-            track = await self._audio.resolve(query, interaction.user.id)
-        except UnsupportedSource:
-            message = "Введите название трека или используйте ссылку на отдельный трек в SoundCloud."
-        except SourceUnavailable:
-            message = "Источник не смог загрузить трек. Попробуйте ещё раз позже."
-        except AudioUnavailable:
-            message = _AUDIO_UNAVAILABLE
-        else:
-            if track is None:
-                message = "Трек не найден."
+        result, message = await self._lookup(query, interaction.user.id, limit=1)
+        if result is not None:
+            if result.playlist:
+                message = await self._import_playlist(request, interaction, result, next_up=next)
+            elif result.tracks:
+                message = await self._enqueue(request, interaction, result.tracks[0], next_up=next)
             else:
-                message = await self._enqueue(request, interaction, track, next_up=next)
+                message = _NO_RESULTS
         await interaction.followup.send(message, allowed_mentions=_NO_MENTIONS)
+
+    @app_commands.command(name="search", description="Найти трек и выбрать запись")
+    @app_commands.describe(query="Исполнитель и название трека")
+    @app_commands.guild_only()
+    async def search(self, interaction: discord.Interaction, query: str) -> None:
+        request = await self._request(interaction)
+        if request is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        result, message = await self._lookup(query, interaction.user.id, limit=5)
+        if result is not None:
+            async with self.service.locks[request.guild.id]:
+                session, message = await self._validate(request, interaction.user)
+                if session is not None:
+                    request = replace(request, session=session, room_revision=session.room_revision)
+            if message is None and result.playlist:
+                message = "Чтобы добавить плейлист, используйте /play."
+            if message is None and result.tracks:
+                view = SearchChoices(self, request, interaction.user.id, result.tracks[:5])
+                await interaction.followup.send("Выберите трек.", view=view, allowed_mentions=_NO_MENTIONS)
+                return
+        await interaction.followup.send(message or _NO_RESULTS, allowed_mentions=_NO_MENTIONS)
+
+    async def _import_playlist(
+        self, request: SessionRequest, interaction: discord.Interaction, result: TrackResults, *, next_up: bool
+    ) -> str:
+        guild = request.guild
+        added = 0
+        after = None
+        error = None
+        for offset in range(0, len(result.tracks), _PLAYLIST_BATCH_SIZE):
+            batch = result.tracks[offset:offset + _PLAYLIST_BATCH_SIZE]
+            async with self.service.locks[guild.id]:
+                session, error = await self._validate(request, interaction.user)
+                if error is not None:
+                    break
+                try:
+                    if session is None:
+                        session, error = await self._open(request, interaction.user)
+                        if error is not None:
+                            break
+                    request = replace(request, session=session, room_revision=session.room_revision)
+                    session.enqueue_batch(batch, next_up=next_up, after=after)
+                    added += len(batch)
+                    after = batch[-1]
+                    session.failed_track = None
+                    self._show_status(session, interaction)
+                    if session.recovery_deadline is None and (attempt := session.start_next()) is not None:
+                        await self.service.play_attempt(guild, session, attempt)
+                except AudioUnavailable:
+                    error = _AUDIO_UNAVAILABLE
+                    break
+            await asyncio.sleep(0)
+        summary = f"Добавлено треков: {added}. Недоступно: {result.unavailable}. Учтены записи, которые вернул источник."
+        return f"{error} {summary}" if error else summary
 
     async def _enqueue(
         self, request: SessionRequest, interaction: discord.Interaction, track: Track, *, next_up: bool
@@ -302,6 +421,7 @@ class Music(commands.Cog):
                         return error
                 position = 1 if next_up else len(session.pending) + 1
                 session.enqueue(track, next_up=next_up)
+                session.failed_track = None
                 self._show_status(session, interaction)
                 attempt = None
                 if session.recovery_deadline is None:
@@ -446,6 +566,7 @@ class Music(commands.Cog):
                 session is None
                 or session.current is None
                 or session.current.id != attempt_id
+                or session.retrying == attempt_id
                 or not await self.service.synchronize(guild, session)
             ):
                 return
@@ -457,7 +578,28 @@ class Music(commands.Cog):
             return
         attempt_id = event_attempt_id(payload)
         if attempt_id is not None:
-            await self.track_ended(payload.player.guild, attempt_id)
+            if payload.reason.casefold() == "loadfailed":
+                await self.service.track_failed(payload.player.guild, attempt_id, reason="Не удалось загрузить запись")
+            else:
+                await self.track_ended(payload.player.guild, attempt_id)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_exception(self, payload: "wavelink.TrackExceptionEventPayload") -> None:
+        if payload.player is None or payload.player.guild is None:
+            return
+        attempt_id = playable_attempt_id(payload.track)
+        if attempt_id is not None:
+            await self.service.track_failed(
+                payload.player.guild, attempt_id, retry=payload.exception.get("severity") != "common"
+            )
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_stuck(self, payload: "wavelink.TrackStuckEventPayload") -> None:
+        if payload.player is None or payload.player.guild is None:
+            return
+        attempt_id = playable_attempt_id(payload.track)
+        if attempt_id is not None:
+            await self.service.track_failed(payload.player.guild, attempt_id, reason="Воспроизведение зависло")
 
     async def _player_connection(self, player: "wavelink.Player", *, connected: bool, position: int = 0) -> None:
         if player is None or player.guild is None:
