@@ -217,16 +217,20 @@ jobs:
       - name: Check VPS installation on disposable GitHub runner
         run: |
           sudo useradd --create-home github-runner
-          sudo -u github-runner mkdir /home/github-runner/actions-runner
-          sudo -u github-runner touch /home/github-runner/actions-runner/{.runner,runsvc.sh}
-          sudo -u github-runner chmod 755 /home/github-runner/actions-runner/runsvc.sh
+          runner_dir=/home/github-runner/actions-runner
+          sudo -u github-runner mkdir -p "$runner_dir/bin"
+          sudo -u github-runner touch "$runner_dir/.runner"
+          printf '%s\n' '#!/bin/sh' 'exec /usr/bin/sleep infinity' | sudo -u github-runner tee "$runner_dir/bin/runsvc.sh"
           sudo bash deploy/install-vps.sh
+          sudo systemctl start vibe-runner.service
+          sudo systemctl is-active vibe-runner.service
+          sudo systemctl stop vibe-runner.service
           sudo systemd-analyze verify /etc/systemd/system/vibe-runner.service
           sudo visudo -c
-          if sudo -u github-runner sudo -n /opt/vibe/deploy-run <<< invalid > result.log 2>&1; then
+          if result=$(sudo -u github-runner sudo -n /opt/vibe/deploy-run <<< invalid 2>&1); then
             exit 1
           fi
-          grep -F 'Invalid GitHub Actions run ID' result.log
+          grep -F 'Invalid GitHub Actions run ID' <<< "$result"
           if sudo -u github-runner sudo -n -l /opt/vibe/deploy-run unexpected; then
             exit 1
           fi

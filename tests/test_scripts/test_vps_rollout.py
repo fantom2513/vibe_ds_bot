@@ -125,3 +125,11 @@ def test_failed_rollback_is_reported(stack, monkeypatch):
         v.rollout(NEW, Mock())
     assert str(error.value.__context__) == "new"
     assert v.STATE.read_text() == OLD
+
+
+def test_main_changed_during_lavalink_startup(stack):
+    recheck = Mock(side_effect=[None, ValueError("main advanced")])
+    with pytest.raises(ValueError, match="main advanced"):
+        v.rollout(NEW, recheck)
+    assert stack[-1][1] == "run"
+    assert not v.STATE.exists()

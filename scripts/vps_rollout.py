@@ -58,6 +58,7 @@ def rollout(digest: str, recheck: Callable[[], None]) -> None:
         music_vps.compose("pull")
         recheck()
         music_vps.start_dependencies()
+        recheck()
     else:
         music_vps.compose("pull", "bot-api")
         recheck()
