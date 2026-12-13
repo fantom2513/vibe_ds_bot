@@ -26,10 +26,11 @@ def init_env(path: Path, guild: str, token: str) -> None:
             file.write(f"{key}={value}\n")
 
 
+COMPOSE = ["docker", "compose", "--env-file", ".env", "-f", "compose.vps.yaml"]
+
+
 def compose(*args: str, check: bool = True) -> int:
-    return subprocess.run(
-        ["docker", "compose", "--env-file", ".env", "-f", "compose.vps.yaml", *args], check=check
-    ).returncode
+    return subprocess.run([*COMPOSE, *args], check=check).returncode
 
 
 def deploy() -> None:
@@ -37,6 +38,12 @@ def deploy() -> None:
         raise SystemExit("Set BOT_DIGEST to the 64 lowercase hex digits from the verified CI bot image")
     compose("config", "--quiet")
     compose("pull")
+    start_dependencies()
+    compose("up", "-d", "--wait", "--wait-timeout", "180", "bot-api")
+    compose("exec", "-T", "bot-api", "python", "-m", "src.bot.music.check")
+
+
+def start_dependencies() -> None:
     compose("up", "-d", "postgres", "lavalink")
     for attempt in range(12):
         if not compose("run", "--rm", "--no-deps", "-T", "bot-api", "python", "-m", "src.bot.music.check", check=False):
@@ -45,8 +52,6 @@ def deploy() -> None:
             time.sleep(5)
     else:
         raise SystemExit("Lavalink unavailable. Inspect docker compose -f compose.vps.yaml logs lavalink")
-    compose("up", "-d", "--wait", "--wait-timeout", "180", "bot-api")
-    compose("exec", "-T", "bot-api", "python", "-m", "src.bot.music.check")
 
 
 if __name__ == "__main__":

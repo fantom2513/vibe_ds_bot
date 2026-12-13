@@ -1,10 +1,5 @@
 name: CI
 
-# push:main запускает этот workflow при каждом мердже в main — нужен,
-# чтобы build-images могла собрать и запушить образы в GHCR сразу после
-# зелёного CI OK. Побочный эффект: пока deploy.yaml ещё держит свою
-# джобу quality, тесты на пуше в main гоняются дважды (здесь и там) —
-# устранится отдельным шагом, когда quality уедет из deploy.yaml.
 on:
   pull_request:
   merge_group:
@@ -42,6 +37,8 @@ jobs:
               - 'src/**'
               - 'tests/**'
               - 'scripts/**'
+              - 'compose.vps.yaml'
+              - 'deploy/**'
               - 'alembic/**'
               - 'requirements*.in'
               - 'requirements*.lock'
@@ -216,6 +213,26 @@ jobs:
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) "$ACTIONLINT_VERSION"
           ./actionlint -color
+
+      - name: Check VPS installation on disposable GitHub runner
+        run: |
+          sudo useradd --create-home github-runner
+          sudo -u github-runner mkdir /home/github-runner/actions-runner
+          sudo -u github-runner touch /home/github-runner/actions-runner/{.runner,runsvc.sh}
+          sudo -u github-runner chmod 755 /home/github-runner/actions-runner/runsvc.sh
+          sudo bash deploy/install-vps.sh
+          sudo systemd-analyze verify /etc/systemd/system/vibe-runner.service
+          sudo visudo -c
+          if sudo -u github-runner sudo -n /opt/vibe/deploy-run <<< invalid > result.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'Invalid GitHub Actions run ID' result.log
+          if sudo -u github-runner sudo -n -l /opt/vibe/deploy-run unexpected; then
+            exit 1
+          fi
+          if sudo -u github-runner test -w /opt/vibe/deploy-run; then
+            exit 1
+          fi
 
   lint-frontend:
     name: Lint frontend
@@ -472,6 +489,7 @@ jobs:
       contents: read
       packages: write
     outputs:
+      digest: ${{ steps.build-bot.outputs.digest }}
       bot_image: ${{ steps.digests.outputs.bot_image }}
       frontend_image: ${{ steps.digests.outputs.frontend_image }}
     steps:
@@ -547,3 +565,16 @@ jobs:
           name: production-image-digests
           path: digests.json
           retention-days: 30
+
+  # The root helper reads this job through the public Actions API.
+  production-digest:
+    name: Production bot ${{ needs.build-images.outputs.digest }}
+    needs: build-images
+    if: always() && needs.build-images.result == 'success'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Validate published digest
+        env:
+          DIGEST: ${{ needs.build-images.outputs.digest }}
+        run: '[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]'

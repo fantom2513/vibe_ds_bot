@@ -76,6 +76,10 @@ Lavalink читает их по внутреннему адресу `MUSIC_MEDIA
 
 ### Новый VPS без публичной панели
 
+Для автоматического деплоя через GitHub Actions используйте
+[установку службы и проверку CI на VPS](docs/vps-production.md).
+Следующие команды предназначены для отдельного ручного запуска.
+
 В отдельной копии репозитория на Linux нужны Python 3.10+ и Docker Compose v2
 с поддержкой `up --wait`. В Discord Developer Portal включите Server Members
 Intent. Пригласите бота с областями `bot` и `applications.commands` и правами
