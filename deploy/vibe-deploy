@@ -1,0 +1,25 @@
+#!/usr/bin/python3 -I
+"""Installed by root. The runner supplies only a CI run ID over stdin."""
+
+import fcntl
+import os
+import signal
+import sys
+
+if os.geteuid() != 0 or len(sys.argv) != 1:
+    sys.exit("Expected root without arguments")
+os.environ.clear()
+os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root")
+os.umask(0o077)
+os.chdir("/opt/vibe")
+sys.path.insert(0, "/opt/vibe")
+
+from scripts.vps_rollout import deploy_run  # noqa: E402
+
+signal.alarm(5)
+run_id = sys.stdin.readline(21).removesuffix("\n")
+signal.alarm(0)
+with open("deploy.lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    deploy_run(run_id)
+print("Deployment healthy")

@@ -1,0 +1,508 @@
+import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from src.bot.client import VoiceBot
+from src.bot.cogs.music import Music
+from src.bot.music.lavalink import AudioUnavailable
+from src.bot.music.session import Track
+from src.bot.music.sources import SourceUnavailable, TrackResults, UnsupportedSource
+
+
+def interaction(guild, channel, *, text_channel=None, user_id=42):
+    if not hasattr(guild, "me"):
+        guild.me = SimpleNamespace(id=99, bot=True, guild=guild, voice=SimpleNamespace(channel=None))
+        guild.voice_client = None
+    user = SimpleNamespace(id=user_id, bot=False, guild=guild, voice=SimpleNamespace(channel=channel))
+    if channel is not None and not hasattr(channel, "members"):
+        channel.members = [user]
+    return SimpleNamespace(
+        channel=text_channel,
+        guild=guild,
+        user=user,
+        response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+async def invoke(bot, name, request, **kwargs):
+    command = bot.tree.get_command(name)
+    assert command is not None
+    await command.callback(command.binding, request, **kwargs)
+
+
+async def connect(guild, channel):
+    guild.voice_client = SimpleNamespace(guild=guild, channel=channel)
+    guild.me.voice.channel = channel
+    return guild.voice_client
+
+
+async def disconnect(guild, connection):
+    assert guild.voice_client is connection
+    guild.voice_client = None
+    guild.me.voice.channel = None
+
+
+@pytest.fixture
+async def music_bot():
+    async with VoiceBot() as bot:
+        audio = SimpleNamespace(
+            start=AsyncMock(),
+            close=AsyncMock(),
+            resolve=AsyncMock(
+                side_effect=lambda query, requester, *, limit: TrackResults((Track(query, query, "SoundCloud", requester, 1, True),))
+            ),
+            refresh=AsyncMock(),
+            connect=AsyncMock(side_effect=connect),
+            disconnect=AsyncMock(side_effect=disconnect),
+            node_session_id=lambda connection: "node-session",
+            owns_node=lambda node: True,
+            recover=AsyncMock(return_value=None),
+            pause=AsyncMock(),
+            volume=AsyncMock(),
+            seek=AsyncMock(),
+            play=AsyncMock(),
+            stop=AsyncMock(),
+        )
+        cog = Music(bot, audio)
+        await bot.add_cog(cog)
+        yield bot, cog, audio
+
+
+async def test_play_queue_skip_and_late_end_advance_once(music_bot):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+
+    for title in ("First", "Second", "Third"):
+        request = interaction(guild, room)
+        await invoke(bot, "play", request, query=title)
+        request.response.defer.assert_awaited_once()
+        assert title in request.followup.send.await_args.args[0]
+
+    audio.connect.assert_awaited_once_with(guild, room)
+    assert audio.play.await_count == 1
+    first = audio.play.await_args.args[1]
+
+    request = interaction(guild, room)
+    await invoke(bot, "queue", request)
+    listing = request.followup.send.await_args.args[0]
+    assert listing.index("First") < listing.index("Second") < listing.index("Third")
+
+    request = interaction(guild, room)
+    skip_acknowledged = asyncio.Event()
+    resume_skip = asyncio.Event()
+
+    async def defer(**kwargs):
+        skip_acknowledged.set()
+        await resume_skip.wait()
+
+    request.response.defer.side_effect = defer
+    skip_task = asyncio.create_task(invoke(bot, "skip", request))
+    await skip_acknowledged.wait()
+    payload = SimpleNamespace(
+        player=SimpleNamespace(guild=guild),
+        reason="finished",
+        track=SimpleNamespace(extras=SimpleNamespace(attempt_id=str(first.id))),
+    )
+    try:
+        await cog.on_wavelink_track_end(payload)
+    finally:
+        resume_skip.set()
+        await skip_task
+    await cog.on_wavelink_track_end(payload)
+    audio.stop.assert_not_awaited()
+    assert [call.args[1].track.title for call in audio.play.await_args_list] == ["First", "Second"]
+
+    request = interaction(guild, room)
+    await invoke(bot, "queue", request)
+    listing = request.followup.send.await_args.args[0]
+    assert "First" not in listing
+    assert listing.index("Second") < listing.index("Third")
+
+
+async def test_foreign_room_commands_keep_playback_intact(music_bot):
+    bot, _, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    await invoke(bot, "play", interaction(guild, SimpleNamespace(id=2)), query="First")
+
+    for name in ("play", "skip", "queue"):
+        request = interaction(guild, SimpleNamespace(id=3))
+        kwargs = {"query": "Second"} if name == "play" else {}
+        await invoke(bot, name, request, **kwargs)
+        assert "<#2>" in request.response.send_message.await_args.args[0]
+
+    assert audio.resolve.await_count == 1
+    assert audio.play.await_count == 1
+    audio.stop.assert_not_awaited()
+
+
+async def test_audio_node_unavailable_explains_failure(music_bot):
+    bot, _, audio = music_bot
+    audio.resolve.side_effect = AudioUnavailable()
+    request = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))
+
+    await invoke(bot, "play", request, query="First")
+
+    assert "Аудиосервер недоступен" in request.followup.send.await_args.args[0]
+    audio.connect.assert_not_awaited()
+
+
+async def test_play_rechecks_requester_room_after_search(music_bot):
+    bot, _, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    request = interaction(guild, SimpleNamespace(id=2))
+
+    async def resolve(query, requester, *, limit):
+        request.user.voice.channel = SimpleNamespace(id=3)
+        return TrackResults((Track(query, query, "SoundCloud", requester, 1, True),))
+
+    audio.resolve.side_effect = resolve
+
+    await invoke(bot, "play", request, query="First")
+
+    assert "сменили голосовой канал" in request.followup.send.await_args.args[0]
+    audio.connect.assert_not_awaited()
+
+
+async def test_skip_replaces_current_and_ignores_delayed_stopped_event(music_bot):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    for title in ("First", "Second", "Third"):
+        await invoke(bot, "play", interaction(guild, room), query=title)
+
+    first = audio.play.await_args.args[1]
+    await invoke(bot, "skip", interaction(guild, room))
+    await cog.track_ended(guild, first.id)
+    audio.stop.assert_awaited_once_with(guild)
+    assert [call.args[1].track.title for call in audio.play.await_args_list] == ["First", "Second"]
+
+
+@pytest.mark.parametrize("opened_connection", [True, False])
+async def test_first_play_when_requester_moves_during_connect(music_bot, opened_connection):
+    bot, _, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    original = SimpleNamespace(id=2)
+    destination = SimpleNamespace(id=3)
+    request = interaction(guild, original)
+    connection = object() if opened_connection else None
+
+    async def connect_during_move(guild, channel):
+        guild.voice_client = connection
+        guild.me.voice.channel = channel
+        request.user.voice.channel = destination
+        return connection
+
+    audio.connect.side_effect = connect_during_move
+    await invoke(bot, "play", request, query="First")
+
+    assert "сменили голосовой канал" in request.followup.send.await_args.args[0]
+    if opened_connection:
+        audio.disconnect.assert_awaited_once_with(guild, connection)
+    else:
+        audio.disconnect.assert_not_awaited()
+    audio.play.assert_not_awaited()
+
+    audio.connect.side_effect = connect
+    await invoke(bot, "play", interaction(guild, destination), query="Second")
+    audio.connect.assert_awaited_with(guild, destination)
+    assert audio.play.await_args.args[1].track.title == "Second"
+
+
+
+def tracks(count):
+    return tuple(Track(str(index), f"Track {index}", "YouTube", 42, 1000, True) for index in range(count))
+
+
+async def test_play_queues_only_highest_ranked_result(music_bot):
+    bot, cog, audio = music_bot
+    audio.resolve.side_effect = None
+    audio.resolve.return_value = TrackResults(tracks(3))
+    guild = SimpleNamespace(id=1)
+    await invoke(bot, "play", interaction(guild, SimpleNamespace(id=2)), query="song")
+    audio.resolve.assert_awaited_once_with("song", 42, limit=1)
+    assert cog.service.sessions[guild.id].current.track.title == "Track 0"
+    assert not cog.service.sessions[guild.id].pending
+
+
+async def test_search_author_can_choose_a_different_result(music_bot):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    audio.resolve.side_effect = None
+    audio.resolve.return_value = TrackResults(tracks(7))
+    requester = interaction(guild, room)
+    await invoke(bot, "search", requester, query="song")
+    audio.resolve.assert_awaited_once_with("song", 42, limit=5)
+    view = requester.followup.send.await_args.kwargs["view"]
+    assert len(view.select.options) == 5
+    assert len(cog.service.sessions) == 0
+    view.select._values = ["2"]
+
+    stranger = interaction(guild, room, user_id=43)
+    await view.choose(stranger)
+    stranger.response.send_message.assert_awaited_once()
+    assert len(cog.service.sessions) == 0
+
+    await view.choose(requester)
+    await view.choose(requester)
+    requester.response.edit_message.assert_awaited_once_with(view=None)
+    assert cog.service.sessions[guild.id].current.track.title == "Track 2"
+    assert not cog.service.sessions[guild.id].pending
+
+
+@pytest.mark.parametrize("ends_session", [False, True])
+async def test_search_cannot_apply_after_room_or_session_changes(music_bot, ends_session):
+    bot, _, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    await invoke(bot, "join", interaction(guild, room))
+    requester = interaction(guild, room)
+    await invoke(bot, "search", requester, query="song")
+    view = requester.followup.send.await_args.kwargs["view"]
+    view.select._values = ["0"]
+    if ends_session:
+        await invoke(bot, "stop", interaction(guild, room))
+        await invoke(bot, "join", interaction(guild, room))
+        message = "сессия завершилась"
+    else:
+        requester.user.voice.channel = SimpleNamespace(id=3)
+        message = "сменили голосовой канал"
+    await view.choose(requester)
+    assert message in requester.followup.send.await_args.args[0]
+    audio.play.assert_not_awaited()
+
+
+async def test_unsupported_service_suggests_manual_title_search(music_bot):
+    bot, _, audio = music_bot
+    audio.resolve.side_effect = UnsupportedSource("Spotify")
+    requester = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))
+    await invoke(bot, "play", requester, query="https://open.spotify.com/track/recording")
+    message = requester.followup.send.await_args.args[0]
+    assert "Spotify" in message and "исполнителя и название" in message
+    audio.play.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stop_between_batches", [False, True])
+async def test_playlist_starts_first_batch_and_keeps_order(music_bot, monkeypatch, stop_between_batches):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    await invoke(bot, "play", interaction(guild, room), query="Before")
+    await invoke(bot, "play", interaction(guild, room), query="After")
+    audio.stop.reset_mock()
+    current = cog.service.sessions[guild.id].current
+    cog.service.sessions[guild.id].complete(current.id, advance=False)
+
+    playlist = tracks(6)
+    audio.resolve.side_effect = None
+    audio.resolve.return_value = TrackResults(playlist, playlist=True, unavailable=2)
+    monkeypatch.setattr("src.bot.cogs.music._PLAYLIST_BATCH_SIZE", 2)
+    stop_task = None
+
+    async def start(guild, attempt):
+        nonlocal stop_task
+        assert attempt.track is playlist[0]
+        assert [track.title for track in cog.service.sessions[guild.id].pending] == ["Track 1", "After"]
+        if stop_between_batches:
+            stop_task = asyncio.create_task(invoke(bot, "stop", interaction(guild, room)))
+            await asyncio.sleep(0)
+
+    audio.play.side_effect = start
+    request = interaction(guild, room)
+    await invoke(bot, "play", request, query="playlist", next=True)
+    message = request.followup.send.await_args.args[0]
+    assert "которые вернул источник" in message
+    assert "Недоступно: 2" in message
+    if stop_between_batches:
+        await stop_task
+        assert "Добавлено треков: 2" in message
+        assert guild.id not in cog.service.sessions
+    else:
+        assert "Добавлено треков: 6" in message
+        assert cog.service.sessions[guild.id].pending[:-1] == playlist[1:]
+        assert cog.service.sessions[guild.id].pending[-1].title == "After"
+
+
+@pytest.mark.parametrize("fail_refresh", [False, True])
+async def test_playback_failure_retries_once_then_advances(music_bot, fail_refresh):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    track_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    first, second = tracks(2)
+    first = replace(first, source_url=track_url)
+    audio.resolve.side_effect = [TrackResults((first,)), TrackResults((second,))]
+    await invoke(bot, "play", interaction(guild, room), query=track_url)
+    await invoke(bot, "play", interaction(guild, room), query="second")
+    session = cog.service.sessions[guild.id]
+    first_attempt = session.current
+    refresh_started = asyncio.Event()
+    finish_refresh = asyncio.Event()
+
+    async def refresh(track):
+        refresh_started.set()
+        await finish_refresh.wait()
+        if fail_refresh:
+            raise SourceUnavailable()
+        return replace(track, reference="fresh")
+
+    audio.refresh.side_effect = refresh
+    payload = SimpleNamespace(
+        player=guild.voice_client, reason="loadFailed",
+        track=SimpleNamespace(extras=SimpleNamespace(attempt_id=str(first_attempt.id))),
+    )
+    retry = asyncio.create_task(cog.on_wavelink_track_end(payload))
+    await refresh_started.wait()
+    await cog.on_wavelink_track_end(payload)
+    assert session.current is first_attempt
+    finish_refresh.set()
+    await retry
+    if not fail_refresh:
+        second_attempt = session.current
+        assert second_attempt.id != first_attempt.id
+        assert second_attempt.track.reference == "fresh"
+        assert second_attempt.track.source_url == track_url
+        await cog.on_wavelink_track_end(payload)
+        assert session.current is second_attempt
+        payload.track.extras.attempt_id = str(second_attempt.id)
+        await cog.on_wavelink_track_end(payload)
+    audio.refresh.assert_awaited_once_with(first)
+    assert session.failed_track.title == first.title
+    assert session.current.track is second
+
+
+async def test_retry_cannot_restart_a_track_in_replacement_session(music_bot):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    first, second = tracks(2)
+    first = replace(first, source_url="https://youtu.be/dQw4w9WgXcQ")
+    audio.resolve.side_effect = [TrackResults((first,)), TrackResults((second,))]
+    await invoke(bot, "play", interaction(guild, room), query=first.source_url)
+    attempt = cog.service.sessions[guild.id].current
+    refresh_started = asyncio.Event()
+    finish_refresh = asyncio.Event()
+
+    async def refresh(track):
+        refresh_started.set()
+        await finish_refresh.wait()
+        return replace(track, reference="fresh")
+
+    audio.refresh.side_effect = refresh
+    task = asyncio.create_task(cog.service.track_failed(guild, attempt.id))
+    await refresh_started.wait()
+    try:
+        await invoke(bot, "stop", interaction(guild, room))
+        await invoke(bot, "play", interaction(guild, room), query="second")
+    finally:
+        finish_refresh.set()
+        await task
+    assert cog.service.sessions[guild.id].current.track is second
+    assert [call.args[1].track for call in audio.play.await_args_list] == [first, second]
+
+
+
+@pytest.mark.parametrize("provider_failed", [False, True])
+async def test_play_defers_before_provider_lookup(music_bot, provider_failed):
+    bot, _, audio = music_bot
+    request = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))
+
+    async def resolve(query, requester, *, limit):
+        request.response.defer.assert_awaited_once_with(ephemeral=True)
+        request.followup.send.assert_not_awaited()
+        if provider_failed:
+            raise SourceUnavailable("YouTube")
+        return TrackResults(tracks(1))
+
+    audio.resolve.side_effect = resolve
+    await invoke(bot, "play", request, query="song")
+    request.followup.send.assert_awaited_once()
+    message = request.followup.send.await_args.args[0]
+    assert ("YouTube не смог загрузить" if provider_failed else "Сейчас играет") in message
+
+
+async def test_search_option_has_artist_version_duration_or_stream_and_provider(music_bot):
+    bot, _, audio = music_bot
+    request = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))
+    recorded, live, long = tracks(3)
+    audio.resolve.side_effect = None
+    audio.resolve.return_value = TrackResults((
+        replace(recorded, artist="Artist", version="Acoustic", duration_ms=125000),
+        replace(live, artist="Channel", duration_ms=None, is_stream=True),
+        replace(long, title="t" * 200, artist="Artist " * 40, version="Remix " * 40, duration_ms=3723000),
+    ))
+    await invoke(bot, "search", request, query="song")
+    view = request.followup.send.await_args.kwargs["view"]
+    first, second, third = view.select.options
+    assert first.description == "Artist · Acoustic · 2:05 · YouTube"
+    assert second.description == "Channel · Прямой эфир · YouTube"
+    assert third.description.endswith(" · 1:02:03 · YouTube")
+    assert "Artist" in third.description and "Remix" in third.description
+    assert len(third.label) == 100
+    assert len(third.description) <= 100
+
+
+
+@pytest.mark.parametrize("fails_during_refresh", [False, True])
+async def test_retry_transport_failure_keeps_current_and_starts_recovery(music_bot, fails_during_refresh):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    first, second = tracks(2)
+    first = replace(first, source_url="https://youtu.be/dQw4w9WgXcQ")
+    fresh = replace(first, reference="fresh")
+    audio.resolve.side_effect = [TrackResults((first,)), TrackResults((second,))]
+    await invoke(bot, "play", interaction(guild, room), query=first.source_url)
+    await invoke(bot, "play", interaction(guild, room), query="second")
+    session = cog.service.sessions[guild.id]
+    session.position_ms = 500
+    original = session.current
+
+    if fails_during_refresh:
+        audio.refresh.side_effect = AudioUnavailable()
+    else:
+        audio.refresh.return_value = fresh
+        audio.play.side_effect = AudioUnavailable()
+
+    await cog.service.track_failed(guild, original.id)
+    assert session.current.id != original.id
+    assert session.current.track is (first if fails_during_refresh else fresh)
+    await cog.track_ended(guild, original.id)
+    assert session.current.track is (first if fails_during_refresh else fresh)
+    assert session.position_ms == 500
+    assert session.pending == (second,)
+    assert session.failed_track is None
+    assert session.recovery_deadline is not None
+    await invoke(bot, "stop", interaction(guild, room))
+
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+async def test_terminal_stuck_track_stops_transport_when_queue_is_empty(music_bot, stop_fails):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    track = tracks(1)[0]
+    audio.resolve.side_effect = None
+    audio.resolve.return_value = TrackResults((track,))
+    await invoke(bot, "play", interaction(guild, room), query="song")
+    session = cog.service.sessions[guild.id]
+    if stop_fails:
+        audio.stop.side_effect = AudioUnavailable()
+    payload = SimpleNamespace(
+        player=guild.voice_client,
+        track=SimpleNamespace(extras=SimpleNamespace(attempt_id=str(session.current.id))),
+    )
+    await cog.on_wavelink_track_stuck(payload)
+    await cog.on_wavelink_track_stuck(payload)
+    audio.stop.assert_awaited_once_with(guild)
+    assert session.current is None
+    assert session.failed_track is track
+    assert session.failure_reason == "Воспроизведение зависло"
+    assert (session.recovery_deadline is not None) is stop_fails
+    await invoke(bot, "stop", interaction(guild, room))

@@ -1,10 +1,12 @@
 """Тесты /api/health: статус бота (Discord gateway) и БД для внешнего мониторинга."""
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from src.api.app import app
+from src.bot.client import VoiceBot
 
 
 @pytest.fixture
@@ -68,3 +70,20 @@ async def test_health_with_failing_pool_returns_db_connected_false(health_client
         response = await client.get("/api/health")
     assert response.status_code == 200
     assert response.json()["db_connected"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [[], ["queue"], ["play", "queue"]])
+async def test_health_requires_play_in_guild_sync_response(health_client, monkeypatch, names):
+    bot = MagicMock()
+    bot.guild_id = 123
+    bot.notifier = None
+    bot.is_ready.return_value = True
+    bot.tree.sync = AsyncMock(return_value=[SimpleNamespace(name=name) for name in names])
+    monkeypatch.setattr(app.state, "bot", bot, raising=False)
+    monkeypatch.setattr(app.state, "pool", None, raising=False)
+    await VoiceBot.on_ready(bot)
+    assert bot.tree.sync.await_args.kwargs["guild"].id == bot.guild_id
+    async with health_client as client:
+        response = await client.get("/health")
+    assert response.json()["play_synced"] is ("play" in names)

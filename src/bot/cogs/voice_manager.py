@@ -46,6 +46,9 @@ class VoiceManager(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
+        if self.bot.user is not None and member.id == self.bot.user.id:
+            return
+
         pool = getattr(self.bot, "pool", None)
         tracker = getattr(self.bot, "tracker", None)
         if pool is None or tracker is None:
