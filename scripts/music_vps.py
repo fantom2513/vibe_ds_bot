@@ -33,8 +33,10 @@ def compose(*args: str, check: bool = True) -> int:
 
 
 def deploy() -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", os.environ.get("BOT_DIGEST", "")):
+        raise SystemExit("Set BOT_DIGEST to the 64 lowercase hex digits from the verified CI bot image")
     compose("config", "--quiet")
-    compose("build", "bot-api")
+    compose("pull")
     compose("up", "-d", "postgres", "lavalink")
     for attempt in range(12):
         if not compose("run", "--rm", "--no-deps", "-T", "bot-api", "python", "-m", "src.bot.music.check", check=False):

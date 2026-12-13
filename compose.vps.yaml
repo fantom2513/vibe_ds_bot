@@ -1,6 +1,14 @@
 name: vibe-music
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "5m"
+    max-file: "3"
+
 services:
   postgres:
+    logging: *logging
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "work_mem=2MB", "-c", "max_connections=30"]
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
@@ -16,18 +24,19 @@ services:
       retries: 12
 
   lavalink:
+    logging: *logging
     image: ghcr.io/lavalink-devs/lavalink:4.2.2
     restart: unless-stopped
     environment:
       LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:?missing audio password}
+      JAVA_TOOL_OPTIONS: "-Xms48m -Xmx192m -XX:+UseSerialGC"
     volumes:
       - ./deploy/lavalink/application.yml:/opt/Lavalink/application.yml:ro
       - ./sounds:/opt/Lavalink/samples:ro
 
   bot-api:
-    build:
-      context: .
-      dockerfile: Dockerfile.bot
+    logging: *logging
+    image: ghcr.io/fantom2513/vibe_ds_bot-bot-api@sha256:${BOT_DIGEST:?missing bot image digest}
     restart: unless-stopped
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?missing Discord token}
