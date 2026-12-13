@@ -71,6 +71,44 @@ Lavalink читает их по внутреннему адресу `MUSIC_MEDIA
 плейлист YouTube, поиск, перенос между комнатами и восстановление после
 краткого перезапуска Lavalink.
 
+### Новый VPS без публичной панели
+
+В отдельной копии репозитория на Linux нужны Python 3.10+ и Docker Compose v2
+с поддержкой `up --wait`. В Discord Developer Portal включите Server Members
+Intent. Пригласите бота с областями `bot` и `applications.commands` и правами
+на просмотр канала, отправку сообщений, встраивание ссылок, подключение и речь.
+
+```bash
+python3 scripts/music_vps.py init
+python3 scripts/music_vps.py up
+docker compose -f compose.vps.yaml ps
+docker compose -f compose.vps.yaml logs --tail=80 bot-api
+```
+
+Команда `init` спрашивает ID гильдии и токен бота в терминале, создаёт
+`.env` с правами 0600 и случайными паролями. Существующий файл сохраняется.
+Храните резервную копию отдельно от Git. Сценарий рассчитан на новую БД
+в томе `vibe-music_pgdata`. Повторный запуск `up` после обновления кода
+сохраняет этот том. Не запускайте две копии бота с одним токеном.
+Это обычный Vibe с его правилами и музыкой. Веб-панель и Uptime Kuma
+не запускаются, порты на хосте не публикуются.
+
+Перед запуском бота `up` проверяет версию Lavalink, авторизацию, плагин
+YouTube и регистрацию источников. После миграций проверяет соединения с
+БД и Discord и регистрацию /play в указанной гильдии. Проверьте в логах `slash_commands_synced` с нужным ID.
+Для проверки поиска с адреса VPS выполните
+
+```bash
+docker compose -f compose.vps.yaml exec -T bot-api python -m src.bot.music.check --youtube-search "Beethoven Moonlight Sonata"
+```
+
+Можно добавить `--youtube-video URL`, `--youtube-playlist URL`,
+`--soundcloud-track URL`, `--bandcamp-track URL` и `--sample` (если задан
+`MUSIC_SAMPLE_PATH`). В кавычках передавайте публичные ссылки.
+Проверка получает сведения о записях. Чтобы подтвердить звук, в Discord
+выполните `/play` с той же ссылкой, добавьте второй трек, проверьте `/queue`,
+`/pause`, `/resume`, `/skip` и `/stop`. Убедитесь, что слышны обе записи.
+
 ## Локальный запуск (без Docker бота)
 
 Удобно для разработки: БД в Docker, бот и API — локально.

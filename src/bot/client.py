@@ -23,6 +23,7 @@ class VoiceBot(commands.Bot):
     pool: Optional[asyncpg.Pool] = None
     tracker: Optional[Any] = None  # модуль/объект с start_session, end_session
     guild_id: Optional[int] = None  # для синхронизации slash-команд с гильдией
+    play_synced: bool = False
     config_changed: bool = False  # флаг после NOTIFY config_changed (перечитание правил при следующем событии)
 
     def __init__(self, command_prefix: str = "!", **kwargs: Any) -> None:
@@ -48,10 +49,12 @@ class VoiceBot(commands.Bot):
             user=str(self.user),
             guild_count=len(self.guilds),
         )
+        self.play_synced = False
         guild_id = getattr(self, "guild_id", None)
         if guild_id is not None:
             self.tree.copy_global_to(guild=discord.Object(id=guild_id))
-            await self.tree.sync(guild=discord.Object(id=guild_id))
+            synced = await self.tree.sync(guild=discord.Object(id=guild_id))
+            self.play_synced = any(command.name == "play" for command in synced)
             logger.info("slash_commands_synced", guild_id=guild_id)
         else:
             await self.tree.sync()

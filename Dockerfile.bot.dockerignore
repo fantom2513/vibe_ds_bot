@@ -1,0 +1,11 @@
+**
+!requirements.lock
+!src/
+!src/**
+!alembic/
+!alembic/**
+!config.yaml
+!alembic.ini
+**/__pycache__/
+**/*.pyc
+**/.env*
