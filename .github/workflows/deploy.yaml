@@ -5,16 +5,6 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      bot_image:
-        description: Full GHCR bot image reference pinned by @sha256
-        required: true
-        type: string
-      frontend_image:
-        description: Full GHCR frontend image reference pinned by @sha256
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -32,38 +22,28 @@ concurrency:
 jobs:
   deploy:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      github.repository == 'fantom2513/vibe_ds_bot' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'fantom2513' &&
+      github.triggering_actor == 'fantom2513'
     runs-on: [self-hosted, linux, x64, lastelle]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
       - name: Download production image digests
-        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: production-image-digests
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Write digests from manual dispatch inputs
-        if: github.event_name == 'workflow_dispatch'
-        # Inputs go through env: and are read back as shell variables, not
-        # spliced into the script text: `${{ inputs.* }}` interpolates at
-        # YAML/expression level before bash ever parses this block, so a
-        # dispatch input containing shell metacharacters would otherwise run
-        # as arbitrary commands on the self-hosted runner, before
-        # deploy_images.py validates anything.
-        env:
-          BOT_IMAGE: ${{ inputs.bot_image }}
-          FRONTEND_IMAGE: ${{ inputs.frontend_image }}
-        run: |
-          printf '{"bot_image": "%s", "frontend_image": "%s"}\n' "$BOT_IMAGE" "$FRONTEND_IMAGE" > digests.json
 
       # python3, не python: этот джоб (в отличие от бывшей quality) не
       # ставит Python через setup-python, а голый `python` на
@@ -212,7 +192,7 @@ jobs:
           docker image prune -f
 
       # No -f/--env-file here: if "Validate digests" itself failed (bad
-      # manual input, corrupt artifact), docker-compose.deploy.yaml and
+      # digest input, corrupt artifact), docker-compose.deploy.yaml and
       # .env never got created, and these steps would die on "no such
       # file or directory" instead of showing anything. `docker compose`
       # resolves the project from docker-compose.yml (present from

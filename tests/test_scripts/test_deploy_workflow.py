@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 WORKFLOW = (
     Path(__file__).resolve().parents[2] / ".github" / "workflows" / "deploy.yaml"
@@ -120,3 +121,31 @@ def test_image_publishing_runs_after_ci_ok_when_other_ci_jobs_are_skipped():
         "if: always() && needs.ci-ok.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'"
         in workflow
     )
+
+
+def test_deploy_workflow_is_restricted_to_trusted_ci_runs():
+    """Only a successful main CI push by the maintainer may trigger deploy."""
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True, {}))
+
+    assert triggers == {
+        "workflow_run": {
+            "workflows": ["CI"],
+            "types": ["completed"],
+            "branches": ["main"],
+        }
+    }
+
+    condition = workflow["jobs"]["deploy"]["if"]
+    assert set(map(str.strip, condition.split("&&"))) == {
+        "github.repository == 'fantom2513/vibe_ds_bot'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+        "github.event.workflow_run.actor.login == 'fantom2513'",
+        "github.triggering_actor == 'fantom2513'",
+        "github.event.workflow_run.head_branch == 'main'",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.conclusion == 'success'",
+    }
+
+    checkout = workflow["jobs"]["deploy"]["steps"][0]
+    assert checkout["with"]["ref"] == "${{ github.event.workflow_run.head_sha }}"
