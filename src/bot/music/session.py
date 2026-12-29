@@ -43,6 +43,7 @@ class MusicSession:
         self.node_session_id: str | None = None
         self.position_ms = 0
         self.position_attempt: tuple[UUID, str] | None = None
+        self.progress_attempt: UUID | None = None
         self.seek_revision = 0
         self.paused = False
         self.volume = 100

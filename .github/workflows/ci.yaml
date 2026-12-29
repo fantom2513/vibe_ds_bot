@@ -26,6 +26,7 @@ jobs:
       backend: ${{ steps.filter.outputs.backend }}
       frontend: ${{ steps.filter.outputs.frontend }}
       docker: ${{ steps.filter.outputs.docker }}
+      music: ${{ steps.filter.outputs.music }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -56,6 +57,17 @@ jobs:
               - 'docker-compose.yml'
               - 'requirements*.lock'
               - '.github/**'
+            music:
+              - 'src/bot/music/**'
+              - 'src/bot/cogs/music.py'
+              - 'src/config/**'
+              - 'src/main.py'
+              - 'deploy/lavalink/**'
+              - 'compose.vps.yaml'
+              - 'Dockerfile.bot*'
+              - 'requirements*.lock'
+              - 'scripts/ci/music_stream.py'
+              - '.github/workflows/ci.yaml'
 
   lint-backend:
     name: Lint backend
@@ -429,6 +441,43 @@ jobs:
             exit 1
           fi
 
+  music-stream:
+    name: Test Lavalink HTTP stream
+    needs: changes
+    if: needs.changes.outputs.music == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LAVALINK_PASSWORD: ci-lavalink-password
+      # Значения для подстановки в Compose. Эти сервисы не запускаются.
+      POSTGRES_PASSWORD: unused
+      BOT_DIGEST: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      DISCORD_TOKEN: unused
+      DISCORD_GUILD_ID: '1'
+      API_SECRET_KEY: unused
+      JWT_SECRET: unused
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Build bot image
+        run: docker build -f Dockerfile.bot -t vibe-bot:music-ci .
+
+      - name: Probe HTTP playback
+        run: |
+          docker compose -f compose.vps.yaml up -d --no-deps lavalink
+          docker run --rm -i --name bot-api --network vibe-music_default \
+            --env LAVALINK_PASSWORD vibe-bot:music-ci python - < scripts/ci/music_stream.py
+
+      - name: Print Lavalink diagnostics
+        if: failure()
+        run: docker compose -f compose.vps.yaml logs --no-color lavalink
+
+      - name: Remove probe containers and network
+        if: always()
+        run: |
+          docker rm -f bot-api 2>/dev/null || true
+          docker compose -f compose.vps.yaml down
+
   ci-ok:
     name: CI OK
     # Единственный required check в branch protection.
@@ -452,6 +501,7 @@ jobs:
       - e2e
       - e2e-report
       - docker-build
+      - music-stream
     runs-on: ubuntu-latest
     steps:
       - name: Verify no dependency failed

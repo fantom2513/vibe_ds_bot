@@ -190,7 +190,7 @@ async def run(settings: Settings, arguments: argparse.Namespace) -> int:
                 failure = True
                 print(f"FAILED {probe.option} — {exc}")
             else:
-                print(f"PASSED {probe.option} — {matched} playable track(s) matched")
+                print(f"PASSED {probe.option} — {matched} track(s) matched (metadata only, playback not verified)")
     return int(failure)
 
 

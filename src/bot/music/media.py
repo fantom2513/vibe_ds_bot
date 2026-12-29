@@ -71,6 +71,12 @@ class PublicResolver(AbstractResolver):
         pass
 
 
+def _open_error(attachment: bool) -> MediaError:
+    if attachment:
+        return MediaError("Не удалось открыть вложение. Загрузите файл ещё раз.")
+    return MediaError("Не удалось открыть ссылку. Прикрепите аудиофайл или укажите прямую ссылку на него.")
+
+
 def _validate_url(url: URL, attachment: bool) -> URL:
     try:
         host = url.raw_host
@@ -94,12 +100,15 @@ def _validate_url(url: URL, attachment: bool) -> URL:
             # aiohttp skips the resolver for IP literals.
             if not _public_address(str(address)):
                 raise ValueError
-        if attachment and (host not in _ATTACHMENT_HOSTS or not url.path.startswith("/attachments/")):
+        if attachment and (
+            host not in _ATTACHMENT_HOSTS
+            or not url.path.startswith(("/attachments/", "/ephemeral-attachments/"))
+        ):
             raise ValueError
         if url.path.lower().endswith((".m3u", ".m3u8", ".pls", ".mpd", ".asx")):
             raise ValueError
     except ValueError:
-        raise MediaError("Требуется публичная HTTPS-ссылка на аудио.") from None
+        raise _open_error(attachment) from None
     return url.with_fragment(None)
 
 
@@ -224,12 +233,12 @@ class MediaRelay:
                             url = url.join(URL(location, encoded=True))
                             continue
                     if response.status != 200 or response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                        raise MediaError("Не удалось получить аудио по ссылке.")
+                        raise _open_error(attachment)
                     yield response
                     return
         except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
-            raise MediaError("Не удалось получить аудио по ссылке.") from None
-        raise MediaError("Слишком много перенаправлений аудио.")
+            raise _open_error(attachment) from None
+        raise _open_error(attachment)
 
     async def prepare(
         self, scope: tuple[int, int], url: str, *, attachment: discord.Attachment | None = None
