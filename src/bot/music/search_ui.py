@@ -58,7 +58,8 @@ class SearchChoices(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(view=None)
         message = await self.cog._enqueue(self.request, interaction, track, next_up=self.next_up)
-        await interaction.followup.send(message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        content, receipt = message if isinstance(message, tuple) else (message, None)
+        await interaction.edit_original_response(content=content, view=receipt, allowed_mentions=discord.AllowedMentions.none())
 
 
 class SearchModal(discord.ui.Modal, title="Найти трек"):

@@ -3,6 +3,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import pytest
 
 from src.bot.client import VoiceBot
@@ -20,7 +21,7 @@ def interaction(guild, channel, *, text_channel=None, user_id=42):
     if channel is not None and not hasattr(channel, "members"):
         channel.members = [user]
     return SimpleNamespace(
-        channel=text_channel,
+        channel=text_channel, edit_original_response=AsyncMock(),
         guild=guild,
         user=user,
         response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
@@ -381,7 +382,7 @@ async def test_search_cannot_apply_after_room_or_session_changes(music_bot, ends
         requester.user.voice.channel = SimpleNamespace(id=3)
         message = "сменили голосовой канал"
     await view.choose(requester)
-    assert message in requester.followup.send.await_args.args[0]
+    assert message in requester.edit_original_response.await_args.kwargs["content"]
     audio.play.assert_not_awaited()
 
 
@@ -431,7 +432,8 @@ async def test_playlist_starts_first_batch_and_keeps_order(music_bot, monkeypatc
         assert "Добавлено треков: 2" in message
         assert guild.id not in cog.service.sessions
     else:
-        assert "Добавлено треков: 6" in message
+        assert "Добавлено треков: 6" in message and "0:06" in message
+        assert [b.label for b in request.followup.send.await_args.kwargs["view"].children] == ["Открыть очередь"]
         assert cog.service.sessions[guild.id].pending[:-1] == playlist[1:]
         assert cog.service.sessions[guild.id].pending[-1].title == "After"
 
@@ -842,3 +844,106 @@ async def test_repeat_transport_failure_starts_recovery(music_bot):
     assert not session.repeat_one
     assert session.recovery_deadline is not None
     assert len(session.pending) + int(session.current is not None) == 1
+
+
+async def test_queued_track_receipt_is_private_and_bound_to_one_copy(music_bot):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    request = interaction(guild, room)
+    first, duplicate = tracks(2)
+    first = replace(first, duration_ms=180000)
+    duplicate = replace(duplicate, duration_ms=30000)
+    audio.resolve.side_effect = [TrackResults((t,)) for t in (first, duplicate, duplicate)]
+    await invoke(bot, "play", request, query="one")
+    session = cog.service.sessions[1]
+    session.position_ms = 30000
+    await invoke(bot, "play", request, query="two")
+    await invoke(bot, "play", request, query="two")
+    reply = request.followup.send.await_args
+    assert reply.kwargs["ephemeral"]
+    # 2:30 left on the current track, then 0:30 before the second copy.
+    assert "№2" in reply.args[0] and "3:00" in reply.args[0] and "0:30" in reply.args[0]
+    assert session.pending[0] is not session.pending[1]
+    original = session.pending[0]
+    remove = next(b for b in reply.kwargs["view"].children if b.label == "Убрать трек")
+    request.edit_original_response = AsyncMock()
+    await remove.callback(request)
+    assert len(session.pending) == 1 and session.pending[0] is original
+    assert session.current.track is first
+
+
+async def test_player_moves_only_own_panel_and_keeps_music(music_bot):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    old = SimpleNamespace(id=7, edit=AsyncMock(), delete=AsyncMock())
+    new = SimpleNamespace(id=9, edit=AsyncMock(), delete=AsyncMock())
+    channel = SimpleNamespace(id=6, last_message_id=8, send=AsyncMock(side_effect=[old, new]))
+    request = interaction(guild, room, text_channel=channel)
+    await invoke(bot, "play", request, query="First")
+    session = cog.service.sessions[1]
+    status = cog._statuses[session]
+    await status.task
+    initial, old_view = session.current, status.view
+    await invoke(bot, "player", request)
+    assert status.message is new and old_view.is_finished()
+    assert not status.view.is_finished()
+    old.delete.assert_awaited_once()
+    channel.last_message_id = new.id
+    await invoke(bot, "player", request)
+    assert channel.send.await_count == 2
+    assert request.followup.send.await_args.kwargs["ephemeral"]
+    assert session.current is initial
+    audio.play.assert_awaited_once()
+    audio.stop.assert_not_awaited()
+
+
+async def test_failed_player_repost_preserves_existing_controls(music_bot):
+    bot, cog, _ = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    old = SimpleNamespace(id=7, edit=AsyncMock(), delete=AsyncMock())
+    channel = SimpleNamespace(id=6, last_message_id=8, send=AsyncMock(return_value=old))
+    request = interaction(guild, room, text_channel=channel)
+    await invoke(bot, "play", request, query="First")
+    status = cog._statuses[cog.service.sessions[1]]
+    await status.task
+    original = status.view
+    channel.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Forbidden")
+    await invoke(bot, "player", request)
+    assert status.message is old and status.view is original and not original.is_finished()
+    old.delete.assert_not_awaited()
+    assert "Не удалось" in request.followup.send.await_args.args[0]
+
+
+async def test_two_player_calls_send_once_and_retire_undeletable_panel(music_bot):
+    bot, cog, _ = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    denied = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Forbidden")
+    old = SimpleNamespace(id=7, edit=AsyncMock(), delete=AsyncMock(side_effect=denied))
+    new = SimpleNamespace(id=9, edit=AsyncMock(), delete=AsyncMock())
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        assert kwargs["silent"]
+        started.set()
+        await release.wait()
+        return new
+
+    channel = SimpleNamespace(id=6, last_message_id=8, send=AsyncMock(return_value=old))
+    request = interaction(guild, room, text_channel=channel)
+    await invoke(bot, "play", request, query="First")
+    status = cog._statuses[cog.service.sessions[1]]
+    await status.task
+    original = status.view
+    channel.send.side_effect = delayed
+    first = asyncio.create_task(invoke(bot, "player", request))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        second = interaction(guild, room, text_channel=channel)
+        await asyncio.wait_for(invoke(bot, "player", second), 2)
+        assert "обновляется" in second.followup.send.await_args.args[0]
+    finally:
+        release.set()
+        await first
+    assert status.message is new and original.is_finished()
+    assert channel.send.await_count == 2
+    assert old.edit.await_args.kwargs["view"] is None

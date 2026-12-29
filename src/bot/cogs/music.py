@@ -21,6 +21,7 @@ from src.bot.music.media import MediaError, MediaRelay, PreparedMedia
 from src.bot.music.player_card import fetch_cover, player_card
 from src.bot.music.playlist_ui import PlaylistChoice
 from src.bot.music.queue_ui import QueueView
+from src.bot.music.receipt import ReceiptView, playlist_duration, queued_text
 from src.bot.music.search_ui import SearchChoices, SearchModal
 from src.bot.music.service import MusicService
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
@@ -30,6 +31,8 @@ from src.config.settings import get_settings
 if TYPE_CHECKING:
     import wavelink
 
+
+PlayResult = str | tuple[str, ReceiptView]
 
 logger = logging.getLogger(__name__)
 _AUDIO_UNAVAILABLE = "Музыка временно недоступна. Попробуйте ещё раз позже."
@@ -86,6 +89,7 @@ class StatusMessage:
     view: "MusicControls | None" = None
     task: asyncio.Task[None] | None = None
     dirty: bool = False
+    repost: bool = False
     text_only: bool = False
     cover_url: str | None = None
     cover: bytes | None = None
@@ -285,7 +289,8 @@ class Music(commands.Cog):
                         status.dirty = True
                         continue
 
-                view = status.view
+                previous = status.message if status.repost else None
+                view = None if previous is not None else status.view
                 if view is None or view.state != MusicControls.control_state(session):
                     view = MusicControls(self, session)
                 text = [] if current else [_NO_TRACK]
@@ -315,9 +320,9 @@ class Music(commands.Cog):
                     files.append(card)
                 content = "\n".join(text) or None
                 try:
-                    if status.message is None:
+                    if status.message is None or previous is not None:
                         status.message = await status.channel.send(
-                            content, files=files, view=view, allowed_mentions=_NO_MENTIONS
+                            content, files=files, view=view, allowed_mentions=_NO_MENTIONS, silent=previous is not None
                         )
                     else:
                         components = {} if view is status.view else {"view": view}
@@ -325,7 +330,7 @@ class Music(commands.Cog):
                             content=content, attachments=files, allowed_mentions=_NO_MENTIONS, **components
                         )
                 except discord.NotFound:
-                    if status.message is None:
+                    if status.message is None or previous is not None:
                         raise
                     status.message = None
                     status.dirty = True
@@ -339,9 +344,18 @@ class Music(commands.Cog):
                 if status.view is not None and status.view is not view:
                     status.view.stop()
                 status.view = view
+                if previous is not None:
+                    try:
+                        await previous.delete()
+                    except discord.NotFound:
+                        pass
+                    except discord.HTTPException:
+                        await previous.edit(content="Плеер перемещён вниз.", attachments=[], view=None)
+                    status.repost = False
         except discord.HTTPException:
             logger.warning("Could not update music status message")
         finally:
+            status.repost = False
             status.task = None
             if session.ended:
                 self._statuses.pop(session, None)
@@ -525,18 +539,22 @@ class Music(commands.Cog):
                 message = await self._play_media(request, interaction, url or "", attachment, next_up=next_up)
             else:
                 message = await self._play_query(request, interaction, query, next_up, playlist_choice)
+            message, receipt = message if isinstance(message, tuple) else (message, None)
             content = f"{message}\n{trace.report()}" if trace else message
             if playlist_choice is not None:
-                reply = await interaction.edit_original_response(content=content, allowed_mentions=_NO_MENTIONS)
+                reply = await interaction.edit_original_response(content=content, view=receipt, allowed_mentions=_NO_MENTIONS)
             else:
                 reply = await interaction.followup.send(
-                    content, ephemeral=True, wait=trace is not None, allowed_mentions=_NO_MENTIONS
+                    content, ephemeral=True, wait=trace is not None, allowed_mentions=_NO_MENTIONS,
+                    **({"view": receipt} if receipt else {}),
                 )
             if trace and trace.attempt is not None:
                 try:
                     await asyncio.wait_for(trace.done.wait(), timeout=12)
                 except TimeoutError:
                     trace.steps.append("за 12 с прогресс не подтверждён")
+                if receipt is not None and receipt.is_finished():
+                    return
                 await reply.edit(content=f"{message}\n{trace.report()}", allowed_mentions=_NO_MENTIONS)
         finally:
             if trace and trace.attempt is not None:
@@ -545,7 +563,7 @@ class Music(commands.Cog):
     async def _play_query(
         self, request: SessionRequest, interaction: discord.Interaction, query: str, next_up: bool,
         playlist_choice: bool | None = None,
-    ) -> str:
+    ) -> PlayResult:
         result, message = await self._lookup(query, interaction.user.id, limit=1)
         if request.trace:
             request.trace.steps.append(f"найдено {len(result.tracks)}" if result else "поиск не удался")
@@ -568,7 +586,7 @@ class Music(commands.Cog):
         attachment: discord.Attachment | None,
         *,
         next_up: bool,
-    ) -> str:
+    ) -> PlayResult:
         if self._media is None:
             return "Сейчас не получается открыть файл. Попробуйте позже."
         guild_id = request.guild.id
@@ -634,7 +652,7 @@ class Music(commands.Cog):
 
     async def _import_playlist(
         self, request: SessionRequest, interaction: discord.Interaction, result: TrackResults, *, next_up: bool
-    ) -> str:
+    ) -> PlayResult:
         guild = request.guild
         added = 0
         after = None
@@ -662,12 +680,17 @@ class Music(commands.Cog):
                     error = _AUDIO_UNAVAILABLE
                     break
             await asyncio.sleep(0)
-        summary = f"Добавлено треков: {added}. Недоступно: {result.unavailable}. Учтены записи, которые вернул источник."
-        return f"{error} {summary}" if error else summary
+        duration = playlist_duration(result.tracks[:added])
+        summary = f"Добавлено треков: {added} · Длительность: {duration}"
+        if result.unavailable:
+            summary += f"\nНедоступно: {result.unavailable}. Учтены записи, которые вернул источник."
+        if error or not added or self.service.sessions.get(guild.id) is not request.session:
+            return f"{error}\n{summary}" if error else summary
+        return f"✅ **Плейлист добавлен**\n{summary}", ReceiptView(self, request.session, interaction.user.id, None)
 
     async def _enqueue(
         self, request: SessionRequest, interaction: discord.Interaction, track: Track, *, next_up: bool
-    ) -> str:
+    ) -> PlayResult:
         guild = request.guild
         async with self.service.locks[guild.id]:
             session, error = await self._validate(request, interaction.user)
@@ -680,6 +703,9 @@ class Music(commands.Cog):
                     if error is not None:
                         return error
                 position = 1 if next_up else len(session.pending) + 1
+                # Receipts target a single queue entry, even for cached search results.
+                if any(item is track for item in session.pending) or (session.current and session.current.track is track):
+                    track = replace(track)
                 session.enqueue(track, next_up=next_up)
                 self._show_status(session, interaction)
                 attempt = None
@@ -695,7 +721,46 @@ class Music(commands.Cog):
                 return f"Запускаю **{track_label(track)}**."
             if attempt is not None:
                 position -= 1
-            return f"В очереди под номером {position} **{track_label(track)}**."
+            return queued_text(session, track, position), ReceiptView(self, session, interaction.user.id, track)
+
+    @app_commands.command(name="player", description="Вернуть плеер вниз чата")
+    @app_commands.guild_only()
+    async def player(self, interaction: discord.Interaction) -> None:
+        request = await self._request(interaction)
+        if request is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        status = None
+        async with self.service.locks[request.guild.id]:
+            session, error = await self._validate(request, interaction.user)
+            if error is None and (session is None or session is not request.session):
+                error = _NO_TRACK
+            if error is None:
+                status = self._statuses.get(session)
+                if status is None or interaction.channel is None:
+                    error = "Плеер ещё не открыт."
+                elif status.channel.id != interaction.channel.id:
+                    error = f"Вызовите /player в <#{status.channel.id}>."
+                elif status.message is None or status.repost:
+                    error = "Плеер уже обновляется."
+                elif getattr(status.channel, "last_message_id", None) == status.message.id:
+                    error = "Плеер уже внизу чата."
+                else:
+                    previous = status.message
+                    status.repost = True
+                    self._status_changed(session)
+                    task = status.task
+        if error is not None:
+            message = error
+        else:
+            await asyncio.shield(task)
+            if session.ended:
+                message = _SESSION_ENDED
+            elif status.message is None or status.message is previous:
+                message = "Не удалось переместить плеер."
+            else:
+                message = "Плеер внизу чата."
+        await interaction.followup.send(message, ephemeral=True, allowed_mentions=_NO_MENTIONS)
 
     @app_commands.command(name="queue", description="Показать музыкальную очередь")
     @app_commands.guild_only()
