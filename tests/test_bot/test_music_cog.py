@@ -752,5 +752,6 @@ async def test_repeat_transport_failure_starts_recovery(music_bot):
     session.repeat_one = True
     audio.play.side_effect = AudioUnavailable
     await cog.track_ended(guild, session.current.id)
+    assert not session.repeat_one
     assert session.recovery_deadline is not None
     assert len(session.pending) + int(session.current is not None) == 1

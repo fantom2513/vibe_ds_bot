@@ -304,6 +304,7 @@ class MusicService:
             try:
                 await self.play_attempt(guild, session, attempt)
             except AudioUnavailable:
+                session.repeat_one = False
                 self.transport_lost(guild, session)
                 logger.warning("Lavalink could not start the next track for guild %s", guild.id)
 
