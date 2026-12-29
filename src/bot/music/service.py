@@ -199,6 +199,15 @@ class MusicService:
         if next_attempt is not None:
             await self.play_attempt(guild, session, next_attempt)
 
+    def edit_queue(self, session: MusicSession, index: int, action: str) -> bool:
+        result = session.edit_queue(index, action)
+        if result is False:
+            return False
+        if isinstance(result, Track):
+            self._discard_media(result)
+        self.changed(session)
+        return True
+
     async def track_failed(
         self, guild: discord.Guild, attempt_id: UUID, *, retry: bool = True, reason: str = "Ошибка воспроизведения"
     ) -> None:
@@ -207,6 +216,7 @@ class MusicService:
             attempt = session.current if session is not None else None
             if attempt is None or attempt.id != attempt_id or session.retrying == attempt_id:
                 return
+            session.repeat_one = False
             if not await self.synchronize(guild, session):
                 return
             if not retry or attempt.retried or attempt.track.source_url is None:
@@ -255,7 +265,7 @@ class MusicService:
             session.position_ms = position
         else:
             try:
-                await self.audio.play(guild, replacement)
+                await self.audio.play(guild, replacement, paused=session.paused)
             except AudioUnavailable:
                 session.position_ms = position
                 self.transport_lost(guild, session)
@@ -264,6 +274,7 @@ class MusicService:
     async def _discard_failed(
         self, guild: discord.Guild, session: MusicSession, attempt: PlaybackAttempt, reason: str
     ) -> None:
+        session.repeat_one = False
         self._discard_media(attempt.track)
         session.failed_track = attempt.track
         session.failure_reason = reason
@@ -281,14 +292,20 @@ class MusicService:
 
     async def track_ended(self, guild: discord.Guild, session: MusicSession, attempt_id: UUID) -> None:
         current = session.current
-        if current is not None and current.id == attempt_id:
+        if current is None or current.id != attempt_id:
+            return
+        if session.repeat_one:
+            attempt = session.repeat_current()
+        else:
             self._discard_media(current.track)
-        attempt = session.complete(attempt_id, advance=session.recovery_deadline is None)
+            attempt = session.complete(attempt_id, advance=session.recovery_deadline is None)
         self.changed(session)
-        if attempt is not None:
+        if attempt is not None and session.recovery_deadline is None:
             try:
                 await self.play_attempt(guild, session, attempt)
             except AudioUnavailable:
+                session.repeat_one = False
+                self.transport_lost(guild, session)
                 logger.warning("Lavalink could not start the next track for guild %s", guild.id)
 
     def _discard_media(self, track: Track) -> None:

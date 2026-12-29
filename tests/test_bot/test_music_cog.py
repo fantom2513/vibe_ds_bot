@@ -72,6 +72,70 @@ async def music_bot():
         yield bot, cog, audio
 
 
+async def test_panel_progress_controls_and_search(music_bot):
+    bot, cog, audio = music_bot
+    panel = SimpleNamespace(edit=AsyncMock())
+    channel = SimpleNamespace(send=AsyncMock(return_value=panel))
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    request = interaction(guild, room, text_channel=channel)
+    request.response.send_modal = AsyncMock()
+    track = Track("id", "Night", "SoundCloud", 42, 90000, True, artist="Sky", artwork="https://example.org/a.jpg")
+    audio.resolve.side_effect = lambda *a, **kw: TrackResults((track,))
+    await invoke(bot, "play", request, query="Night")
+    session = cog.service.sessions[1]
+    status = cog._statuses[session]
+    await status.task
+    embed = channel.send.await_args.kwargs["embed"]
+    assert embed.title == "Sky" and embed.thumbnail.url == track.artwork
+    await cog.on_wavelink_track_start(track_event(session.connection, session.current.id))
+    await cog._player_connection(session.connection, connected=True, position=500)
+    await status.task
+    original_view = status.view
+    for boundary in (5000, 10000, 15000):
+        await cog._player_connection(session.connection, connected=True, position=boundary - 1)
+        assert status.task is None
+        await cog._player_connection(session.connection, connected=True, position=boundary)
+        await status.task
+        assert status.view is original_view and not original_view.is_finished()
+        assert "view" not in panel.edit.await_args.kwargs
+        assert f"0:{boundary // 1000:02}" in panel.edit.await_args.kwargs["embed"].description
+    await status.view.repeat.callback(request)
+    await status.task
+    assert session.repeat_one
+    await status.view.volume.callback(request)
+    levels = request.followup.send.await_args.kwargs["view"]
+    await next(button for button in levels.children if button.label == "25%").callback(request)
+    await status.task
+    audio.volume.assert_awaited_once_with(guild, 25)
+    await status.view.search.callback(request)
+    modal = request.response.send_modal.await_args.args[0]
+    assert modal.timeout == 120
+    modal.query._value = "Night"
+    await modal.on_submit(request)
+    audio.resolve.assert_awaited_with("Night", 42, limit=5)
+    request.response.defer.assert_awaited_with(ephemeral=True, thinking=True)
+    assert request.followup.send.await_args.kwargs["ephemeral"]
+
+
+async def test_panel_retry_cannot_duplicate_a_track(music_bot):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    channel = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(edit=AsyncMock())))
+    request = interaction(guild, room, text_channel=channel)
+    await invoke(bot, "play", request, query="Night")
+    session = cog.service.sessions[1]
+    status = cog._statuses[session]
+    await status.task
+    await cog.service.track_failed(guild, session.current.id, retry=False)
+    await status.task
+    retry = status.view.retry
+    await retry.callback(request)
+    await retry.callback(request)
+    await status.task
+    assert audio.play.await_count == 2
+    assert session.current.track.title == "Night" and not session.pending
+
+
 async def test_play_queue_skip_and_late_end_advance_once(music_bot):
     bot, cog, audio = music_bot
     guild = SimpleNamespace(id=1)
@@ -650,3 +714,44 @@ async def test_debug_toggle_without_track_does_not_join(music_bot):
         assert bool(cog._debug_until) is enabled
     audio.connect.assert_not_awaited()
     audio.resolve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source", ["Интернет-радио", "YouTube"])
+async def test_failed_source_controls(music_bot, source):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    panel = SimpleNamespace(edit=AsyncMock())
+    request = interaction(guild, room, text_channel=SimpleNamespace(send=AsyncMock(return_value=panel)))
+    audio.resolve.side_effect = lambda *a, **k: TrackResults((Track("id", "Night", source, 42, None, False),))
+    await invoke(bot, "play", request, query="Night")
+    session = cog.service.sessions[1]
+    status = cog._statuses[session]
+    await status.task
+    await cog.service.track_failed(guild, session.current.id, retry=False)
+    await status.task
+    content = panel.edit.await_args.kwargs["content"]
+    if source == "Интернет-радио":
+        assert status.view.retry not in status.view.children
+        assert "/play" in content
+    else:
+        assert "другую запись" in content
+        retry = status.view.retry
+        audio.play.side_effect = AudioUnavailable
+        await retry.callback(request)
+        await retry.callback(request)
+        assert audio.play.await_count == 2
+        assert len(session.pending) + int(session.current is not None) == 1
+        assert session.recovery_deadline is not None
+
+
+async def test_repeat_transport_failure_starts_recovery(music_bot):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    await invoke(bot, "play", interaction(guild, room), query="Night")
+    session = cog.service.sessions[1]
+    session.repeat_one = True
+    audio.play.side_effect = AudioUnavailable
+    await cog.track_ended(guild, session.current.id)
+    assert not session.repeat_one
+    assert session.recovery_deadline is not None
+    assert len(session.pending) + int(session.current is not None) == 1
