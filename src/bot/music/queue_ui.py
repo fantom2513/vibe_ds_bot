@@ -34,6 +34,7 @@ class QueueView(discord.ui.View):
     def _render(self) -> None:
         from src.bot.cogs.music import track_label
 
+        revision = self.revision
         self.clear_items()
         pages = max(1, (len(self.snapshot) + _PAGE_SIZE - 1) // _PAGE_SIZE)
         self.page = max(0, min(self.page, pages - 1))
@@ -43,7 +44,10 @@ class QueueView(discord.ui.View):
                 discord.SelectOption(label=f"{i + 1}. {track_label(track)}"[:100], value=str(i), default=i == self.selected)
                 for i, track in enumerate(self.snapshot[start:start + _PAGE_SIZE], start)
             ], row=0)
-            select.callback = self._select
+            async def select_track(interaction: discord.Interaction) -> None:
+                await self._act(interaction, "select", int(interaction.data["values"][0]), revision=revision)
+
+            select.callback = select_track
             self.add_item(select)
         if not self.snapshot:
             return
@@ -58,14 +62,13 @@ class QueueView(discord.ui.View):
                 continue
             button = discord.ui.Button(label=label, disabled=disabled, style=discord.ButtonStyle.secondary, row=1)
             async def callback(interaction: discord.Interaction, action: str = action) -> None:
-                await self._act(interaction, action)
+                await self._act(interaction, action, revision=revision)
             button.callback = callback
             self.add_item(button)
 
-    async def _select(self, interaction: discord.Interaction) -> None:
-        await self._act(interaction, "select", int(interaction.data["values"][0]))
-
-    async def _act(self, interaction: discord.Interaction, action: str, selected: int | None = None) -> None:
+    async def _act(
+        self, interaction: discord.Interaction, action: str, selected: int | None = None, *, revision: int | None = None
+    ) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Управлять очередью может только тот, кто её открыл.", ephemeral=True)
             return
@@ -75,7 +78,8 @@ class QueueView(discord.ui.View):
         if request.session is not self.session:
             await interaction.response.send_message("Музыкальная сессия завершилась. Повторите команду.", ephemeral=True)
             return
-        revision = self.revision
+        if revision is None:
+            revision = self.revision
         await interaction.response.defer()
         async with self.cog.service.locks[request.guild.id]:
             if revision != self.revision:

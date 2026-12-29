@@ -39,6 +39,7 @@ _SESSION_ENDED = "Музыкальная сессия завершилась. П
 _MOVED = "Вы или бот сменили голосовой канал. Повторите команду в текущем канале."
 _NO_RESULTS = "Трек не найден."
 _PLAYLIST_BATCH_SIZE = 25
+_TEMPORARY_SOURCES = {"Вложение", "HTTPS-аудио", "Интернет-радио"}
 _PROGRESS_INTERVAL_MS = 5_000
 _NO_MENTIONS = discord.AllowedMentions.none()
 
@@ -130,6 +131,7 @@ class MusicControls(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
         self.session = session
+        self.state = self.control_state(session)
         self.attempt = session.current
         self.paused = session.paused
         self.toggle.label = "Продолжить" if self.paused else "Пауза"
@@ -141,8 +143,15 @@ class MusicControls(discord.ui.View):
         self.volume.disabled = session.recovery_deadline is not None
         self.queue.label = f"Очередь · {len(session.pending)}"
         self.failed = session.failed_track
-        if self.attempt or not self.failed or self.failed.source in {"Вложение", "HTTPS-аудио"} or self.volume.disabled:
+        if self.attempt or not self.failed or self.failed.source in _TEMPORARY_SOURCES or self.volume.disabled:
             self.remove_item(self.retry)
+
+    @staticmethod
+    def control_state(session: MusicSession) -> tuple:
+        return (
+            session.current.id if session.current else None, session.paused, session.repeat_one,
+            session.recovery_deadline is not None, len(session.pending), id(session.failed_track),
+        )
 
     @discord.ui.button(label="Пауза", style=discord.ButtonStyle.primary, row=0)
     async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -277,7 +286,9 @@ class Music(commands.Cog):
                         await status.message.edit(content="Музыкальная сессия завершена.", view=None, embed=None)
                     return
 
-                view = MusicControls(self, session)
+                view = status.view
+                if view is None or view.state != MusicControls.control_state(session):
+                    view = MusicControls(self, session)
                 current, pending = session.current, session.pending
                 text = [f"Музыка в <#{session.channel_id}>"]
                 if current is None:
@@ -293,18 +304,22 @@ class Music(commands.Cog):
                     text.append(_RECOVERING)
                 if session.failed_track is not None:
                     text.append(f"{session.failure_reason} — **{track_label(session.failed_track)}**.")
-                    if session.failed_track.source in {"Вложение", "HTTPS-аудио"}:
+                    if session.failed_track.source in _TEMPORARY_SOURCES:
                         text.append("Отправьте файл или ссылку заново через /play.")
+                    elif session.failed_track.source == "YouTube":
+                        text.append("Эта запись YouTube сейчас недоступна. Выберите другую запись через «Найти трек».")
                 content = "\n".join(text)
                 embed = player_embed(session)
                 if status.message is not None:
                     try:
-                        await status.message.edit(content=content, embed=embed, view=view, allowed_mentions=_NO_MENTIONS)
+                        # Keep registered custom IDs live during progress updates.
+                        components = {} if view is status.view else {"view": view}
+                        await status.message.edit(content=content, embed=embed, allowed_mentions=_NO_MENTIONS, **components)
                     except discord.NotFound:
                         status.message = None
                 if status.message is None:
                     status.message = await status.channel.send(content, embed=embed, view=view, allowed_mentions=_NO_MENTIONS)
-                if status.view is not None:
+                if status.view is not None and status.view is not view:
                     status.view.stop()
                 status.view = view
         except discord.HTTPException:
@@ -709,7 +724,7 @@ class Music(commands.Cog):
                 elif action == "retry":
                     if session.recovery_deadline is not None:
                         message = _RECOVERING
-                    elif failed is None or session.failed_track is not failed or session.current is not None:
+                    elif failed is None or session.failed_track is not failed or session.current is not None or failed.source in _TEMPORARY_SOURCES:
                         message = "Плеер уже обновился."
                     else:
                         session.enqueue(replace(failed, requester_id=interaction.user.id), next_up=True)
@@ -719,7 +734,8 @@ class Music(commands.Cog):
                             await self.service.play_attempt(request.guild, session, attempt)
                             message = f"Запускаю **{track_label(failed)}**."
                         except AudioUnavailable:
-                            message = _AUDIO_UNAVAILABLE
+                            self.service.transport_lost(request.guild, session)
+                            message = _RECOVERING
                 else:
                     try:
                         message = await self._apply_control(request.guild, session, action, attempt, value)

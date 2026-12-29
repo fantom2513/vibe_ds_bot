@@ -65,7 +65,7 @@ class SearchModal(discord.ui.Modal, title="Найти трек"):
     query = discord.ui.TextInput(label="Исполнитель и название", max_length=200)
 
     def __init__(self, cog: Music, session: MusicSession) -> None:
-        super().__init__()
+        super().__init__(timeout=120)
         self.cog = cog
         self.session = session
 
