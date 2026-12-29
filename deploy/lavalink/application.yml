@@ -24,10 +24,21 @@ plugins:
     allowDirectPlaylistIds: false
     clients:
       - MUSIC
+      - ANDROID_VR
+      - WEB
+      - WEBEMBEDDED
       - IOS
       - MWEB
       - ANDROID_MUSIC
       - TVHTML5_SIMPLY
+    # Keep the original search and collection loaders independent of playback.
+    clientOptions:
+      ANDROID_VR:
+        playback: false
+      WEB:
+        playback: false
+      WEBEMBEDDED:
+        playback: false
 
 logging:
   request:
