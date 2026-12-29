@@ -21,6 +21,7 @@ class Track:
     artist: str | None = None
     version: str | None = None
     is_stream: bool = False
+    artwork: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,7 @@ class MusicSession:
         self.progress_attempt: UUID | None = None
         self.seek_revision = 0
         self.paused = False
+        self.repeat_one = False
         self.volume = 100
         self.ended = False
         self.retrying: UUID | None = None
@@ -88,18 +90,42 @@ class MusicSession:
             return None
         self._current = None
         self.position_ms = 0
+        self.paused = False
         if advance:
             return self.start_next()
         return None
 
     def skip(self, attempt_id: UUID) -> PlaybackAttempt | None:
+        if self._current is not None and self._current.id == attempt_id:
+            self.repeat_one = False
         return self.complete(attempt_id)
+
+    def edit_queue(self, index: int, action: str) -> Track | bool:
+        if index < 0 or index >= len(self._pending):
+            return False
+        if action == "remove":
+            track = self._pending[index]
+            del self._pending[index]
+            return track
+        target = index + (-1 if action == "up" else 1)
+        if action not in ("up", "down") or not 0 <= target < len(self._pending):
+            return False
+        self._pending[index], self._pending[target] = self._pending[target], self._pending[index]
+        return True
 
     def restart_current(self) -> PlaybackAttempt | None:
         if self._current is not None:
             self._current = PlaybackAttempt(uuid4(), self._current.track, self._current.retried)
             return self._current
         return self.start_next()
+
+    def repeat_current(self) -> PlaybackAttempt | None:
+        if self._current is None:
+            return None
+        self.position_ms = 0
+        self.paused = False
+        self._current = PlaybackAttempt(uuid4(), self._current.track)
+        return self._current
 
     def retry_current(self, track: Track) -> PlaybackAttempt:
         self.position_ms = 0

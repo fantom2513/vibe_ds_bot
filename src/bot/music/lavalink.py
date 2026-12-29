@@ -44,7 +44,7 @@ class AudioAdapter(Protocol):
     async def refresh(self, track: Track) -> Track: ...
     async def connect(self, guild: discord.Guild, channel: discord.VoiceChannel) -> discord.VoiceProtocol | None: ...
     async def disconnect(self, guild: discord.Guild, connection: discord.VoiceProtocol) -> None: ...
-    async def play(self, guild: discord.Guild, attempt: PlaybackAttempt) -> None: ...
+    async def play(self, guild: discord.Guild, attempt: PlaybackAttempt, *, paused: bool = False) -> None: ...
     async def stop(self, guild: discord.Guild) -> None: ...
     async def pause(self, guild: discord.Guild, paused: bool) -> None: ...
     async def volume(self, guild: discord.Guild, value: int) -> None: ...
@@ -121,6 +121,7 @@ class LavalinkAudio:
         playable, lookup = candidate.playable, candidate.lookup
         raw = playable.raw_data
         plugin_info = raw.get("pluginInfo")
+        artwork = raw.get("info", {}).get("artworkUrl")
         version = plugin_info.get("version") if isinstance(plugin_info, dict) else None
         return Track(
             reference=json.dumps(raw),
@@ -131,6 +132,7 @@ class LavalinkAudio:
             is_seekable=playable.is_seekable,
             source_url=lookup.value if lookup.source != "local" else None,
             artist=playable.author or None,
+            artwork=artwork if isinstance(artwork, str) and artwork.startswith("https://") and "?" not in artwork else None,
             version=version if isinstance(version, str) else None,
             is_stream=playable.is_stream,
         )
@@ -237,8 +239,8 @@ class LavalinkAudio:
             raise AudioUnavailable
         return player
 
-    async def play(self, guild: discord.Guild, attempt: PlaybackAttempt) -> None:
-        await self._play(self._player(guild), attempt)
+    async def play(self, guild: discord.Guild, attempt: PlaybackAttempt, *, paused: bool = False) -> None:
+        await self._play(self._player(guild), attempt, paused=paused)
 
     async def _play(
         self, player: "wavelink.Player", attempt: PlaybackAttempt, *, position: int = 0, paused: bool | None = None
