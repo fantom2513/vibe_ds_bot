@@ -278,6 +278,47 @@ async def test_first_play_when_requester_moves_during_connect(music_bot, opened_
 
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+async def test_play_confirms_playlist_before_loading(music_bot, mixed, whole):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    request = interaction(guild, room)
+    playlist = "https://www.youtube.com/playlist?list=PL49CF3715CB9EF31D"
+    video = "https://www.youtube.com/watch?v=5PyLgaqvYhA"
+    query = "https://youtu.be/5PyLgaqvYhA?list=PL49CF3715CB9EF31D&t=25s" if mixed else playlist
+    items = tracks(4)
+    single = mixed and not whole
+    audio.resolve.side_effect = [TrackResults((items[2],)) if single else TrackResults(items, playlist=True)]
+    await invoke(bot, "play", request, query=query)
+    audio.resolve.assert_not_awaited()
+    assert request.followup.send.await_args.kwargs["ephemeral"]
+    view = request.followup.send.await_args.kwargs["view"]
+    assert view.select.options[0].default
+    if not whole:
+        request.data = {"values": ["single"]}
+        await view.select.callback(request)
+    request.edit_original_response = AsyncMock()
+    await view.start.callback(request)
+    audio.resolve.assert_awaited_once_with(video if single else playlist, 42, limit=1)
+    session = cog.service.sessions[1]
+    assert session.current.track is items[2 if single else 0]
+    assert session.pending == (items[1:] if whole else ())
+
+
+async def test_playlist_confirmation_after_leaving_voice_does_not_load(music_bot):
+    bot, _, audio = music_bot
+    request = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))
+    await invoke(bot, "play", request, query="https://youtube.com/playlist?list=PL49CF3715CB9EF31D")
+    view = request.followup.send.await_args.kwargs["view"]
+    request.user.voice.channel = None
+    request.edit_original_response = AsyncMock()
+    await view.start.callback(request)
+    audio.resolve.assert_not_awaited()
+    audio.connect.assert_not_awaited()
+    request.edit_original_response.assert_awaited_once()
+
+
 def tracks(count):
     return tuple(Track(str(index), f"Track {index}", "YouTube", 42, 1000, True) for index in range(count))
 
