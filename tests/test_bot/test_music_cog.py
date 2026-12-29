@@ -147,7 +147,7 @@ async def test_audio_node_unavailable_explains_failure(music_bot):
 
     await invoke(bot, "play", request, query="First")
 
-    assert "Аудиосервер недоступен" in request.followup.send.await_args.args[0]
+    assert "Музыка временно недоступна" in request.followup.send.await_args.args[0]
     audio.connect.assert_not_awaited()
 
 
@@ -423,7 +423,85 @@ async def test_play_defers_before_provider_lookup(music_bot, provider_failed):
     await invoke(bot, "play", request, query="song")
     request.followup.send.assert_awaited_once()
     message = request.followup.send.await_args.args[0]
-    assert ("YouTube не смог загрузить" if provider_failed else "Сейчас играет") in message
+    assert ("YouTube не смог загрузить" if provider_failed else "Запускаю") in message
+
+
+async def test_playback_source_failure_remains_on_existing_panel_until_next_start(music_bot):
+    bot, cog, audio = music_bot
+    guild = SimpleNamespace(id=1)
+    room = SimpleNamespace(id=2)
+    panel = SimpleNamespace(edit=AsyncMock())
+    text_channel = SimpleNamespace(send=AsyncMock(return_value=panel))
+    request = interaction(guild, room, text_channel=text_channel)
+
+    await invoke(bot, "play", request, query="First")
+    session = cog.service.sessions[guild.id]
+    status = cog._statuses[session]
+    await status.task
+    first = track_event(guild.voice_client, session.current.id)
+    first.exception = {
+        "severity": "common",
+        "cause": "dev.lavalink.youtube.AllClientsFailed: https://example.invalid/private-source",
+    }
+    first.reason = "loadFailed"
+
+    await cog.on_wavelink_track_exception(first)
+    await cog.on_wavelink_track_exception(first)
+    await cog.on_wavelink_track_end(first)
+    await status.task
+    audio.stop.assert_awaited_once_with(guild)
+    panel.edit.assert_awaited_once()
+    content = panel.edit.await_args.kwargs["content"]
+    assert "Сейчас ничего не играет" in content
+    assert "Не удалось включить трек" in content
+    assert "First" in content
+    assert "private-source" not in content
+
+    await invoke(bot, "play", request, query="Second")
+    await status.task
+    assert "Не удалось включить трек" in panel.edit.await_args.kwargs["content"]
+    await cog.on_wavelink_track_start(track_event(guild.voice_client, session.current.id))
+    await cog._player_connection(guild.voice_client, connected=True, position=120)
+    await status.task
+    assert "Не удалось включить трек" not in panel.edit.await_args.kwargs["content"]
+    text_channel.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("label", ["HTTPS-аудио", "Вложение"])
+async def test_media_label_omits_duplicate_source_and_signed_url(music_bot, label):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    panel = SimpleNamespace(edit=AsyncMock())
+    channel = SimpleNamespace(send=AsyncMock(return_value=panel))
+    request = interaction(guild, room, text_channel=channel)
+    url = "https://example.invalid/audio?signature=fixture-token"
+    cog._media = SimpleNamespace(prepare=AsyncMock(), close=AsyncMock())
+    audio.resolve_media = AsyncMock(return_value=Track(url, label, label, request.user.id, None, False, url))
+    audio.refresh.side_effect = SourceUnavailable(label)
+    media = {"query": url} if label == "HTTPS-аудио" else {"attachment": SimpleNamespace(url=url, filename=label)}
+
+    await invoke(bot, "play", request, **media)
+    response = request.followup.send.await_args.args[0]
+    session = cog.service.sessions[guild.id]
+    status = cog._statuses[session]
+    await status.task
+    playback = channel.send.await_args.args[0]
+    await invoke(bot, "queue", request)
+    queue = request.followup.send.await_args.args[0]
+    await cog.on_wavelink_track_stuck(track_event(guild.voice_client, session.current.id))
+    await status.task
+    failure = panel.edit.await_args.kwargs["content"]
+
+    assert session.current is None
+    for content in (response, playback, queue, failure):
+        expected = "Аудиофайл" if label == "HTTPS-аудио" else label
+        assert f"**{expected}**" in content
+        assert "HTTPS" not in content
+        assert "fixture-token" not in content
+
+
+def track_event(player, attempt_id):
+    return SimpleNamespace(player=player, track=SimpleNamespace(extras=SimpleNamespace(attempt_id=str(attempt_id))))
 
 
 async def test_search_option_has_artist_version_duration_or_stream_and_provider(music_bot):
@@ -506,3 +584,65 @@ async def test_terminal_stuck_track_stops_transport_when_queue_is_empty(music_bo
     assert session.failure_reason == "Воспроизведение зависло"
     assert (session.recovery_deadline is not None) is stop_fails
     await invoke(bot, "stop", interaction(guild, room))
+
+@pytest.mark.parametrize("failed", [True, False])
+async def test_owner_debug_private_and_bound_to_attempt(music_bot, failed):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    bot.is_owner = AsyncMock(return_value=True)
+    cog.service.now = lambda: 10
+    request = interaction(guild, room)
+    panel = SimpleNamespace(edit=AsyncMock())
+    request.followup.send.return_value = panel
+    sent = asyncio.Event()
+    async def send(*args, **kwargs):
+        sent.set()
+        return panel
+
+    request.followup.send.side_effect = send
+    task = asyncio.create_task(invoke(bot, "play", request, query="First", debug=True))
+    try:
+        await asyncio.wait_for(sent.wait(), timeout=1)
+        assert request.followup.send.await_args.kwargs["ephemeral"]
+        session = cog.service.sessions[1]
+        event = track_event(session.connection, session.current.id)
+        await cog.on_wavelink_track_start(event)
+        if failed:
+            event.exception = {"cause": "AllClientsFailed https://private.invalid/?key=TOKEN", "severity": "common"}
+            await cog.on_wavelink_track_exception(event)
+        else:
+            await cog._player_connection(session.connection, connected=True, position=320)
+    finally:
+        await asyncio.wait_for(task, timeout=1)
+    report = panel.edit.await_args.kwargs["content"]
+    assert "TrackStart" in report and ("AllClientsFailed" if failed else "320 мс") in report
+    assert "TOKEN" not in report and "private.invalid" not in report
+    for user, now, debug in [(43, 20, False), (42, 30, True), (42, 911, False)]:
+        cog.service.now = lambda: now
+        other = interaction(guild, room, user_id=user)
+        audio.resolve.side_effect = SourceUnavailable("YouTube")
+        await invoke(bot, "play", other, query="test")
+        assert ("Диагностика" in other.followup.send.await_args.args[0]) is debug
+
+
+async def test_debug_denied_before_lookup(music_bot):
+    bot, _, audio = music_bot
+    bot.is_owner = AsyncMock(return_value=False)
+    request = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))
+    await invoke(bot, "play", request, query="test", debug=True)
+    audio.resolve.assert_not_awaited()
+    assert request.followup.send.await_args.kwargs["ephemeral"]
+    assert "владельцу" in request.followup.send.await_args.args[0]
+
+
+async def test_debug_toggle_without_track_does_not_join(music_bot):
+    bot, cog, audio = music_bot
+    bot.is_owner = AsyncMock(return_value=True)
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    for enabled in (True, False):
+        request = interaction(guild, room)
+        await invoke(bot, "play", request, debug=enabled)
+        assert request.followup.send.await_args.kwargs["ephemeral"]
+        assert bool(cog._debug_until) is enabled
+    audio.connect.assert_not_awaited()
+    audio.resolve.assert_not_awaited()

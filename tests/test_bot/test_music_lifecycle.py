@@ -320,6 +320,13 @@ async def test_slash_commands_and_single_status_controls(rooms):
         await invoke(bot, "play", request, query=title, next=(title == "A3"))
     assert [track.title for track in session.pending] == ["A3", "A2"]
     await status.task
+    assert "Запускаю **A1" in status_message.edit.await_args.kwargs["content"]
+    await confirm_current_track(cog, session)
+    await cog._player_connection(session.connection, connected=True, position=0)
+    assert "Запускаю **A1" in cog._queue_text(session)
+    await cog._player_connection(session.connection, connected=True, position=250)
+    await status.task
+    assert "Сейчас играет **A1" in cog._queue_text(session)
     assert "Сейчас играет **A1 (SoundCloud)**" in status_message.edit.await_args.kwargs["content"]
     assert "<@42>" in status_message.edit.await_args.kwargs["content"]
     assert "Следующий трек — **A3 (SoundCloud)**" in status_message.edit.await_args.kwargs["content"]

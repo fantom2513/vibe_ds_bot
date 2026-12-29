@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -28,10 +28,11 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-_AUDIO_UNAVAILABLE = "Аудиосервер недоступен. Попробуйте ещё раз позже."
-_RECOVERING = "Восстанавливаю подключение к аудиосерверу."
+_AUDIO_UNAVAILABLE = "Музыка временно недоступна. Попробуйте ещё раз позже."
+_RECOVERING = "Переподключаюсь. Очередь сохранена."
 _NO_ROOM = "Войдите в голосовой канал, чтобы управлять музыкой."
 _NO_TRACK = "Сейчас ничего не играет."
+_SOURCE_PLAYBACK_FAILED = "Не удалось включить трек"
 _SESSION_ENDED = "Музыкальная сессия завершилась. Повторите команду."
 _MOVED = "Вы или бот сменили голосовой канал. Повторите команду в текущем канале."
 _NO_RESULTS = "Трек не найден."
@@ -45,8 +46,21 @@ def voice_channel(member: discord.User | discord.Member) -> discord.VoiceChannel
 
 
 def track_label(track: Track) -> str:
-    title = discord.utils.escape_markdown(" ".join(track.title.split())[:60])
-    return f"{title} ({track.source})"
+    if track.source == "HTTPS-аудио":
+        return "Аудиофайл"
+    title = " ".join(track.title.split())
+    label = discord.utils.escape_markdown(title[:60])
+    return label if title == track.source or track.source == "Вложение" else f"{label} ({track.source})"
+
+
+@dataclass
+class PlayTrace:
+    steps: list[str]
+    attempt: UUID | None = None
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def report(self) -> str:
+        return "**Диагностика запуска** · только вам\n" + " → ".join(self.steps)
 
 
 @dataclass(frozen=True)
@@ -56,6 +70,7 @@ class SessionRequest:
     session: MusicSession | None
     epoch: int
     room_revision: int
+    trace: PlayTrace | None = None
 
 
 @dataclass
@@ -155,6 +170,8 @@ class Music(commands.Cog):
         self.bot = bot
         self._audio = audio
         self._media = media
+        self._debug_until: dict[tuple[int, int], float] = {}
+        self._traces: dict[UUID, PlayTrace] = {}
         self._statuses: dict[MusicSession, StatusMessage] = {}
         self.service = MusicService(audio, self._status_changed, media=media, now=now, sleep=sleep)
         self._startup_task: asyncio.Task[None] | None = None
@@ -229,7 +246,7 @@ class Music(commands.Cog):
                 if current is None:
                     text.append(_NO_TRACK)
                 else:
-                    state = "На паузе" if session.paused else "Сейчас играет"
+                    state = self._playback_state(session)
                     text.extend([f"{state} **{track_label(current.track)}**.", f"Поставил <@{current.track.requester_id}>."])
                 if pending:
                     text.append(f"Следующий трек — **{track_label(pending[0])}**.")
@@ -344,7 +361,23 @@ class Music(commands.Cog):
         except AudioUnavailable:
             return None, _AUDIO_UNAVAILABLE
 
+    def _watch_start(self, request: SessionRequest, attempt: PlaybackAttempt) -> None:
+        trace = request.trace
+        if trace is not None and trace.attempt is None:
+            trace.attempt = attempt.id
+            trace.steps.append("запрос плееру")
+            self._traces[attempt.id] = trace
+
+    def _record(self, attempt: UUID, step: str, *, final: bool = True) -> None:
+        trace = self._traces.get(attempt)
+        if trace and not trace.done.is_set():
+            if step not in trace.steps:
+                trace.steps.append(step)
+            if final:
+                trace.done.set()
+
     @app_commands.command(name="play", description="Поставить трек, плейлист, аудиофайл или радио")
+    @app_commands.describe(debug="Личная диагностика на 15 минут (владелец бота)")
     @app_commands.describe(query="Название трека или ссылка", next="Поставить следующим", attachment="Аудиофайл")
     @app_commands.guild_only()
     async def play(
@@ -353,29 +386,74 @@ class Music(commands.Cog):
         query: str | None = None,
         next: bool = False,
         attachment: discord.Attachment | None = None,
+        debug: bool | None = None,
     ) -> None:
         request = await self._request(interaction)
         if request is None:
             return
         query = (query or "").strip()
-        if bool(query) == (attachment is not None):
+        if (query and attachment is not None) or (not query and attachment is None and debug is None):
             await interaction.response.send_message("Укажите название, ссылку или один аудиофайл.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
-        url = direct_media_url(query)
-        if attachment is not None or url is not None:
-            message = await self._play_media(request, interaction, url or "", attachment, next_up=next)
-            await interaction.followup.send(message, allowed_mentions=_NO_MENTIONS)
+        key = request.guild.id, interaction.user.id
+        now = self.service.now()
+        if self._debug_until.get(key, 0) <= now:
+            self._debug_until.pop(key, None)
+        if debug is not None or key in self._debug_until:
+            if not await self.bot.is_owner(interaction.user):
+                self._debug_until.pop(key, None)
+                if debug is not None:
+                    await interaction.followup.send("Диагностика доступна только владельцу бота.", ephemeral=True)
+                    return
+            elif debug is True:
+                self._debug_until[key] = now + 900
+            elif debug is False:
+                self._debug_until.pop(key, None)
+        if not query and attachment is None:
+            state = "включена на 15 минут" if debug else "выключена"
+            await interaction.followup.send(f"Личная диагностика {state}.", ephemeral=True)
             return
+        url = direct_media_url(query)
+        trace = None
+        if key in self._debug_until:
+            trace = PlayTrace(["вложение" if attachment else "ссылка" if url else "поиск"])
+            request = replace(request, trace=trace)
+        try:
+            if attachment is not None or url is not None:
+                message = await self._play_media(request, interaction, url or "", attachment, next_up=next)
+            else:
+                message = await self._play_query(request, interaction, query, next)
+            if trace is None:
+                await interaction.followup.send(message, ephemeral=True, allowed_mentions=_NO_MENTIONS)
+                return
+            reply = await interaction.followup.send(
+                f"{message}\n{trace.report()}", ephemeral=True, wait=True, allowed_mentions=_NO_MENTIONS
+            )
+            if trace.attempt is not None:
+                try:
+                    await asyncio.wait_for(trace.done.wait(), timeout=12)
+                except TimeoutError:
+                    trace.steps.append("за 12 с прогресс не подтверждён")
+                await reply.edit(content=trace.report(), allowed_mentions=_NO_MENTIONS)
+        finally:
+            if trace and trace.attempt is not None:
+                self._traces.pop(trace.attempt, None)
+
+    async def _play_query(
+        self, request: SessionRequest, interaction: discord.Interaction, query: str, next_up: bool
+    ) -> str:
         result, message = await self._lookup(query, interaction.user.id, limit=1)
+        if request.trace:
+            request.trace.steps.append(f"найдено {len(result.tracks)}" if result else "поиск не удался")
         if result is not None:
             if result.playlist:
-                message = await self._import_playlist(request, interaction, result, next_up=next)
+                message = await self._import_playlist(request, interaction, result, next_up=next_up)
             elif result.tracks:
-                message = await self._enqueue(request, interaction, result.tracks[0], next_up=next)
+                message = await self._enqueue(request, interaction, result.tracks[0], next_up=next_up)
             else:
                 message = _NO_RESULTS
-        await interaction.followup.send(message, allowed_mentions=_NO_MENTIONS)
+        return message
 
     async def _play_media(
         self,
@@ -387,7 +465,7 @@ class Music(commands.Cog):
         next_up: bool,
     ) -> str:
         if self._media is None:
-            return "Сервис аудиофайлов недоступен."
+            return "Сейчас не получается открыть файл. Попробуйте позже."
         guild_id = request.guild.id
         async with self.service.locks[guild_id]:
             _, error = await self._validate(request, interaction.user)
@@ -397,14 +475,18 @@ class Music(commands.Cog):
         track: Track | None = None
         try:
             prepared = await self._media.prepare((guild_id, request.epoch), url, attachment=attachment)
+            if request.trace:
+                request.trace.steps.append("файл или поток доступен")
             track = await self._audio.resolve_media(prepared, interaction.user.id)
             return await self._enqueue(request, interaction, track, next_up=next_up)
         except MediaError as exc:
+            if request.trace:
+                request.trace.steps.append("ошибка чтения аудио")
             return str(exc)
         except SourceUnavailable:
             if self.service.epoch(guild_id) != request.epoch:
                 return _SESSION_ENDED
-            return "Аудиосервер не смог загрузить это аудио."
+            return "Не удалось включить аудио. Попробуйте другой файл."
         except AudioUnavailable:
             return _AUDIO_UNAVAILABLE
         finally:
@@ -461,9 +543,9 @@ class Music(commands.Cog):
                     session.enqueue_batch(batch, next_up=next_up, after=after)
                     added += len(batch)
                     after = batch[-1]
-                    session.failed_track = None
                     self._show_status(session, interaction)
                     if session.recovery_deadline is None and (attempt := session.start_next()) is not None:
+                        self._watch_start(request, attempt)
                         await self.service.play_attempt(guild, session, attempt)
                 except AudioUnavailable:
                     error = _AUDIO_UNAVAILABLE
@@ -488,18 +570,18 @@ class Music(commands.Cog):
                         return error
                 position = 1 if next_up else len(session.pending) + 1
                 session.enqueue(track, next_up=next_up)
-                session.failed_track = None
                 self._show_status(session, interaction)
                 attempt = None
                 if session.recovery_deadline is None:
                     attempt = session.start_next()
                     if attempt is not None:
+                        self._watch_start(request, attempt)
                         await self.service.play_attempt(guild, session, attempt)
             except AudioUnavailable:
                 return _AUDIO_UNAVAILABLE
 
             if attempt is not None and attempt.track is track:
-                return f"Сейчас играет **{track_label(track)}**."
+                return f"Запускаю **{track_label(track)}**."
             if attempt is not None:
                 position -= 1
             return f"В очереди под номером {position} **{track_label(track)}**."
@@ -617,10 +699,18 @@ class Music(commands.Cog):
         return "Воспроизведение приостановлено." if paused else "Воспроизведение продолжено."
 
     @staticmethod
+    def _playback_state(session: MusicSession) -> str:
+        if session.paused:
+            return "На паузе"
+        if session.current and session.progress_attempt == session.current.id:
+            return "Сейчас играет"
+        return "Запускаю"
+
+    @staticmethod
     def _queue_text(session: MusicSession) -> str:
         current = session.current
         pending = session.pending
-        lines = [f"Сейчас играет **{track_label(current.track)}**." if current else _NO_TRACK]
+        lines = [f"{Music._playback_state(session)} **{track_label(current.track)}**." if current else _NO_TRACK]
         lines.extend(f"{index}. {track_label(track)}" for index, track in enumerate(pending[:10], 1))
         if len(pending) > 10:
             lines.append(f"Ещё треков в очереди: {len(pending) - 10}.")
@@ -651,6 +741,7 @@ class Music(commands.Cog):
         node_id = self._audio.node_session_id(player)
         if attempt_id == session.current.id and node_id is not None:
             session.position_attempt = attempt_id, node_id
+            self._record(attempt_id, "TrackStart", final=False)
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: "wavelink.TrackEndEventPayload") -> None:
@@ -658,6 +749,7 @@ class Music(commands.Cog):
             return
         attempt_id = event_attempt_id(payload)
         if attempt_id is not None:
+            self._record(attempt_id, "TrackEnd до подтверждения прогресса")
             if payload.reason.casefold() == "loadfailed":
                 await self.service.track_failed(payload.player.guild, attempt_id, reason="Не удалось загрузить запись")
             else:
@@ -669,8 +761,11 @@ class Music(commands.Cog):
             return
         attempt_id = playable_attempt_id(payload.track)
         if attempt_id is not None:
+            cause = payload.exception.get("cause") or ""
+            self._record(attempt_id, "AllClientsFailed" if "AllClientsFailed" in cause else "TrackException")
+            reason = _SOURCE_PLAYBACK_FAILED if "AllClientsFailed" in cause else "Ошибка воспроизведения"
             await self.service.track_failed(
-                payload.player.guild, attempt_id, retry=payload.exception.get("severity") != "common"
+                payload.player.guild, attempt_id, retry=payload.exception.get("severity") != "common", reason=reason
             )
 
     @commands.Cog.listener()
@@ -679,6 +774,7 @@ class Music(commands.Cog):
             return
         attempt_id = playable_attempt_id(payload.track)
         if attempt_id is not None:
+            self._record(attempt_id, "TrackStuck")
             await self.service.track_failed(payload.player.guild, attempt_id, reason="Воспроизведение зависло")
 
     async def _player_connection(self, player: "wavelink.Player", *, connected: bool, position: int = 0) -> None:
@@ -695,6 +791,8 @@ class Music(commands.Cog):
             if self.service.sessions.get(guild.id) is not session or not await self.service.synchronize(guild, session):
                 return
             if not connected:
+                if attempt:
+                    self._record(attempt.id, "нет голосового подключения")
                 self.service.transport_lost(guild, session)
             elif session.recovery_deadline is not None:
                 await self.service.recover(guild, session)
@@ -705,6 +803,11 @@ class Music(commands.Cog):
                 and confirmed is not None
                 and confirmed == (attempt.id, self._audio.node_session_id(player))
             ):
+                if not session.paused and position > session.position_ms and session.progress_attempt != attempt.id:
+                    session.progress_attempt = attempt.id
+                    session.failed_track = None
+                    self._record(attempt.id, f"голос подключён, позиция {position} мс")
+                    self._status_changed(session)
                 session.position_ms = position
 
     @commands.Cog.listener()
