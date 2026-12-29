@@ -749,10 +749,14 @@ class Music(commands.Cog):
             return
         attempt_id = event_attempt_id(payload)
         if attempt_id is not None:
-            self._record(attempt_id, "TrackEnd до подтверждения прогресса")
             if payload.reason.casefold() == "loadfailed":
+                # The exception with the provider reason can follow the end event.
+                self._record(attempt_id, "TrackEnd (loadFailed)", final=False)
+                if trace := self._traces.get(attempt_id):
+                    asyncio.get_running_loop().call_later(0.5, trace.done.set)
                 await self.service.track_failed(payload.player.guild, attempt_id, reason="Не удалось загрузить запись")
             else:
+                self._record(attempt_id, "TrackEnd до подтверждения прогресса")
                 await self.track_ended(payload.player.guild, attempt_id)
 
     @commands.Cog.listener()
