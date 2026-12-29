@@ -87,6 +87,7 @@ def test_probe_success_normalizes_identifiers_and_reports_versions(fake_http, ca
     assert requests == ["info", "ytsearch:public query", _VIDEO, _PLAYLIST, _SOUNDCLOUD, _BANDCAMP, _SAMPLE]
     output = capsys.readouterr().out
     assert output.count("PASSED") == 7
+    assert output.count("metadata only") == 6
     assert "Lavalink 4.3.8, youtube-plugin 1.19.1" in output
     for secret in ("private-password", "Private Title", "private-encoded-track", "keep-private", "public query", _VIDEO, _SAMPLE):
         assert secret not in output
