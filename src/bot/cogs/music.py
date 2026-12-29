@@ -270,6 +270,7 @@ class Music(commands.Cog):
         self._status_changed(session)
 
     async def _refresh_status(self, session: MusicSession, status: StatusMessage) -> None:
+        text_only = status.text_only
         try:
             while status.dirty:
                 status.dirty = False
@@ -281,7 +282,7 @@ class Music(commands.Cog):
                     return
 
                 current = session.current
-                cover_url = current.track.artwork if current and not status.text_only else None
+                cover_url = current.track.artwork if current and not text_only else None
                 if status.cover_url != cover_url:
                     status.cover_url = cover_url
                     status.cover = await fetch_cover(cover_url)
@@ -303,7 +304,7 @@ class Music(commands.Cog):
                     elif session.failed_track.source == "YouTube":
                         text.append("Эта запись YouTube сейчас недоступна. Выберите другую запись через «Поиск».")
                 files = []
-                if current and status.text_only:
+                if current and text_only:
                     text.insert(0, f"{self._playback_state(session)} · **{track_label(current.track)}**")
                     if session.pending:
                         text.append(f"Далее · {track_label(session.pending[0])}")
@@ -338,11 +339,12 @@ class Music(commands.Cog):
                 except discord.Forbidden:
                     if not files:
                         raise
-                    status.text_only = True
+                    text_only = True
                     status.dirty = True
                     continue
                 if status.view is not None and status.view is not view:
                     status.view.stop()
+                status.text_only = text_only
                 status.view = view
                 if previous is not None:
                     try:

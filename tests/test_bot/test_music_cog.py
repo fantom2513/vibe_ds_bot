@@ -912,6 +912,10 @@ async def test_failed_player_repost_preserves_existing_controls(music_bot):
     assert status.message is old and status.view is original and not original.is_finished()
     old.delete.assert_not_awaited()
     assert "Не удалось" in request.followup.send.await_args.args[0]
+    assert not status.text_only
+    cog._status_changed(cog.service.sessions[1])
+    await status.task
+    assert old.edit.await_args.kwargs["attachments"][0].filename == "player.png"
 
 
 async def test_two_player_calls_send_once_and_retire_undeletable_panel(music_bot):
