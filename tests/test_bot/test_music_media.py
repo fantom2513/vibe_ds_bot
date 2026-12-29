@@ -113,6 +113,42 @@ async def test_finite_audio_uses_private_seekable_file_and_revokes_by_scope(rela
 
 
 @pytest.mark.asyncio
+async def test_ephemeral_attachment_wav_is_downloaded_with_signed_url(relay, tmp_path):
+    wav = b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 16
+    url = "https://cdn.discordapp.com/ephemeral-attachments/10/20/audio.wav?ex=123&hm=secret"
+    upload = SimpleNamespace(url=url, size=len(wav), filename="audio.wav")
+    relay._client = Client([Response(wav, length=len(wav), mime="audio/wav")])
+    result = await relay.prepare((9, 0), "", attachment=upload)
+    assert relay._client.requested == [url]
+    assert not result.is_stream and result.title == "audio.wav"
+    assert next(tmp_path.iterdir()).read_bytes() == wav
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [
+    "https://cdn.discordapp.com.evil.example/ephemeral-attachments/10/20/a.wav",
+    "https://cdn.discordapp.com/ephemeral-attachments-extra/10/20/a.wav",
+    "https://127.0.0.1/ephemeral-attachments/10/20/a.wav",
+])
+async def test_attachment_redirect_rejects_untrusted_target(relay, target):
+    url = "https://cdn.discordapp.com/ephemeral-attachments/10/20/a.wav"
+    upload = SimpleNamespace(url=url, size=28, filename="a.wav")
+    relay._client = Client([Response(status=302, headers={"Location": target})])
+    with pytest.raises(media.MediaError, match="Загрузите файл ещё раз"):
+        await relay.prepare((9, 0), "", attachment=upload)
+    assert relay._client.requested == [url]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [403, 404])
+async def test_expired_upload_prompts_reupload(relay, code):
+    upload = SimpleNamespace(url="https://cdn.discordapp.com/attachments/10/20/song.mp3", size=28, filename="song.mp3")
+    relay._client = Client([Response(status=code)])
+    with pytest.raises(media.MediaError, match="Загрузите файл ещё раз"):
+        await relay.prepare((9, 0), "", attachment=upload)
+
+
+@pytest.mark.asyncio
 async def test_attachment_uses_cdn_and_enforces_actual_size(relay, tmp_path):
     url = "https://cdn.discordapp.com/attachments/10/20/music.mp3?signature=secret-value"
     upload = SimpleNamespace(url=url, size=len(_MP3), filename="music.mp3")
@@ -232,7 +268,7 @@ async def test_radio_ignores_disconnected_downstream_client(relay, monkeypatch):
 @pytest.mark.asyncio
 async def test_redirect_to_nonpublic_is_never_requested(relay):
     relay._client = Client([Response(status=302, headers={"Location": "https://127.0.0.1/path"})])
-    with pytest.raises(media.MediaError, match="публичная HTTPS"):
+    with pytest.raises(media.MediaError, match="Прикрепите аудиофайл"):
         await relay.prepare((9, 0), _URL)
     assert relay._client.requested == [_URL]
 
