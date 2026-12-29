@@ -568,6 +568,49 @@ def track_event(player, attempt_id):
     return SimpleNamespace(player=player, track=SimpleNamespace(extras=SimpleNamespace(attempt_id=str(attempt_id))))
 
 
+@pytest.mark.parametrize("retried", [False, True])
+async def test_youtube_finished_before_exception_does_not_consume_failure(music_bot, retried):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    first, second = tracks(2)
+    first = replace(first, source_url="https://youtu.be/5PyLgaqvYhA", duration_ms=7200000)
+    audio.resolve.side_effect = [TrackResults((first,)), TrackResults((second,))]
+    audio.refresh.return_value = first
+    await invoke(bot, "play", interaction(guild, room), query=first.source_url)
+    await invoke(bot, "play", interaction(guild, room), query="second")
+    session = cog.service.sessions[guild.id]
+    if retried:
+        await cog.service.track_failed(guild, session.current.id)
+    event = track_event(guild.voice_client, session.current.id)
+    event.reason = "finished"
+    event.exception = {"cause": "AllClientsFailedException", "severity": "suspicious"}
+    await cog.on_wavelink_track_start(event)
+    end = asyncio.create_task(cog.on_wavelink_track_end(event))
+    await asyncio.sleep(0)
+    await cog.on_wavelink_track_exception(event)
+    await end
+    audio.refresh.assert_awaited_once_with(first)
+    if retried:
+        assert session.failed_track is first
+        assert session.current.track is second
+    else:
+        assert session.current.track is first and session.current.retried
+        assert session.pending == (second,)
+
+
+async def test_youtube_short_track_can_finish_before_first_update(music_bot):
+    bot, cog, audio = music_bot
+    guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    audio.resolve.side_effect = [TrackResults(tracks(1))]
+    await invoke(bot, "play", interaction(guild, room), query="short")
+    session = cog.service.sessions[guild.id]
+    event = track_event(guild.voice_client, session.current.id)
+    event.reason = "finished"
+    await cog.on_wavelink_track_end(event)
+    assert session.current is None and session.failed_track is None
+    audio.refresh.assert_not_awaited()
+
+
 async def test_search_option_has_artist_version_duration_or_stream_and_provider(music_bot):
     bot, _, audio = music_bot
     request = interaction(SimpleNamespace(id=1), SimpleNamespace(id=2))

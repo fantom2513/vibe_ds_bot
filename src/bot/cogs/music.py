@@ -851,8 +851,18 @@ class Music(commands.Cog):
                     asyncio.get_running_loop().call_later(0.5, trace.done.set)
                 await self.service.track_failed(payload.player.guild, attempt_id, reason="Не удалось загрузить запись")
             else:
+                finished = payload.reason.casefold() == "finished"
+                session = self.service.sessions.get(payload.player.guild.id)
+                if (
+                    finished and session is not None and session.current is not None
+                    and session.current.id == attempt_id and session.current.track.source == "YouTube"
+                    and session.progress_attempt != attempt_id
+                ):
+                    # YouTube may send finished just before the matching TrackException.
+                    # Let it claim the attempt without holding the guild lock.
+                    await asyncio.sleep(0.5)
                 self._record(attempt_id, "TrackEnd до подтверждения прогресса")
-                await self.track_ended(payload.player.guild, attempt_id, finished=payload.reason.casefold() == "finished")
+                await self.track_ended(payload.player.guild, attempt_id, finished=finished)
 
     @commands.Cog.listener()
     async def on_wavelink_track_exception(self, payload: "wavelink.TrackExceptionEventPayload") -> None:
