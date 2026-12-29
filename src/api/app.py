@@ -38,6 +38,7 @@ async def health(request: Request) -> dict[str, bool | str]:
         "status": "ok",
         "discord_connected": discord_connected,
         "db_connected": db_connected,
+        "play_synced": discord_connected and getattr(bot, "play_synced", False) is True,
     }
 
 app.add_middleware(

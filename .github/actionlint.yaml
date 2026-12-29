@@ -9,4 +9,4 @@
 # метки не стоит.
 self-hosted-runner:
   labels:
-    - lastelle
+    - vibe-de

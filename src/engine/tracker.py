@@ -106,6 +106,8 @@ async def sync_from_guild(
     recovered = 0
     for channel in guild.voice_channels:
         for member in channel.members:
+            if guild.me is not None and member.id == guild.me.id:
+                continue
             key = (member.id, channel.id)
             if key in _sessions:
                 continue

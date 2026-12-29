@@ -1,0 +1,17 @@
+[Unit]
+Description=Vibe production GitHub Actions runner
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=github-runner
+WorkingDirectory=/home/github-runner/actions-runner
+ExecStartPre=/usr/bin/install -m 0755 bin/runsvc.sh runsvc.sh
+ExecStart=/home/github-runner/actions-runner/runsvc.sh
+Restart=always
+RestartSec=15
+TimeoutStopSec=5min
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

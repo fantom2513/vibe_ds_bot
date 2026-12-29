@@ -1,0 +1,74 @@
+name: vibe-music
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "5m"
+    max-file: "3"
+
+services:
+  postgres:
+    logging: *logging
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "work_mem=2MB", "-c", "max_connections=30"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: bot
+      POSTGRES_DB: voice_bot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing database password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bot", "-d", "voice_bot"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  lavalink:
+    logging: *logging
+    image: ghcr.io/lavalink-devs/lavalink:4.2.2
+    restart: unless-stopped
+    environment:
+      LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:?missing audio password}
+      JAVA_TOOL_OPTIONS: "-Xms48m -Xmx192m -XX:+UseSerialGC"
+    volumes:
+      - ./deploy/lavalink/application.yml:/opt/Lavalink/application.yml:ro
+      - ./sounds:/opt/Lavalink/samples:ro
+
+  bot-api:
+    logging: *logging
+    image: ghcr.io/fantom2513/vibe_ds_bot-bot-api@sha256:${BOT_DIGEST:?missing bot image digest}
+    restart: unless-stopped
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?missing Discord token}
+      DISCORD_GUILD_ID: "${DISCORD_GUILD_ID:?missing guild ID}"
+      API_SECRET_KEY: ${API_SECRET_KEY:?missing API secret}
+      JWT_SECRET: ${JWT_SECRET:?missing JWT secret}
+      API_HOST: 127.0.0.1
+      DATABASE_URL: postgresql+asyncpg://bot:${POSTGRES_PASSWORD}@postgres:5432/voice_bot
+      MUSIC_ENABLED: "true"
+      LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:?missing audio password}
+      MUSIC_SAMPLE_PATH: ${MUSIC_SAMPLE_PATH:-}
+    volumes:
+      - ./sounds:/app/data/sounds
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lavalink:
+        condition: service_started
+    command: ["sh", "-c", "alembic upgrade head && exec python -m src.main"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json,sys,urllib.request;
+          h=json.load(urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3));
+          sys.exit(0 if h['discord_connected'] and h['db_connected'] and h['play_synced'] else 1)
+      interval: 10s
+      timeout: 5s
+      retries: 9
+      start_period: 30s
+
+volumes:
+  pgdata: {}

@@ -58,6 +58,18 @@ services:
       retries: 12
       start_period: 10s
 
+  lavalink:
+    image: ghcr.io/lavalink-devs/lavalink:4.2.2
+    profiles: [music]
+    environment:
+      LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:-}
+    volumes:
+      - ./deploy/lavalink/application.yml:/opt/Lavalink/application.yml:ro
+      - ./sounds:/opt/Lavalink/samples:ro
+    networks:
+      - internal
+    restart: unless-stopped
+
   uptime-kuma:
     image: louislam/uptime-kuma:1
     container_name: uptime-kuma
