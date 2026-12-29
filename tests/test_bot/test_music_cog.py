@@ -585,7 +585,7 @@ async def test_terminal_stuck_track_stops_transport_when_queue_is_empty(music_bo
     assert (session.recovery_deadline is not None) is stop_fails
     await invoke(bot, "stop", interaction(guild, room))
 
-@pytest.mark.parametrize("failed", [True, False])
+@pytest.mark.parametrize("failed", [True, False, "end_first"])
 async def test_owner_debug_private_and_bound_to_attempt(music_bot, failed):
     bot, cog, audio = music_bot
     guild, room = SimpleNamespace(id=1), SimpleNamespace(id=2)
@@ -608,6 +608,10 @@ async def test_owner_debug_private_and_bound_to_attempt(music_bot, failed):
         event = track_event(session.connection, session.current.id)
         await cog.on_wavelink_track_start(event)
         if failed:
+            if failed == "end_first":
+                event.reason = "loadFailed"
+                await cog.on_wavelink_track_end(event)
+                await asyncio.sleep(0)
             event.exception = {"cause": "AllClientsFailed https://private.invalid/?key=TOKEN", "severity": "common"}
             await cog.on_wavelink_track_exception(event)
         else:

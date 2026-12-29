@@ -143,3 +143,13 @@ def test_bad_cli_arguments_are_redacted(capsys):
         check.main(["--unknown", "https://example.com/secret"])
     assert exc.value.code == 2
     assert "secret" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("version", ["2.0.0-rc.1", "2.0.0-rc.2", "1.18.2"])
+def test_only_approved_youtube_candidate_is_accepted(version):
+    info = dict(_INFO, plugins=[{"name": "youtube-plugin", "version": version}])
+    if version == "2.0.0-rc.2":
+        with pytest.raises(check.CheckFailed):
+            check._validate_info(info)
+    else:
+        assert version in check._validate_info(info)

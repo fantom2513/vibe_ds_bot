@@ -13,6 +13,7 @@ from src.bot.music.sources import Lookup, UnsupportedSource, source_lookups
 from src.config.settings import Settings
 
 _VERSION = re.compile(r"([0-9]{1,6})\.([0-9]{1,6})\.[0-9]{1,6}")
+_YOUTUBE_VERSION = re.compile(r"(?:[0-9]{1,6}\.){2}[0-9]{1,6}|2\.0\.0-rc\.1")
 _SOURCES = {"youtube", "soundcloud", "bandcamp", "local", "http"}
 _TIMEOUT = aiohttp.ClientTimeout(total=15, connect=5)
 
@@ -87,8 +88,8 @@ def _validate_info(info: dict) -> str:
     plugin_version = None
     if isinstance(plugins, list):
         plugin_version = next((
-            _release_version(plugin.get("version")) for plugin in plugins
-            if isinstance(plugin, dict) and plugin.get("name") == "youtube-plugin"
+            _YOUTUBE_VERSION.fullmatch(plugin["version"]) for plugin in plugins
+            if isinstance(plugin, dict) and plugin.get("name") == "youtube-plugin" and isinstance(plugin.get("version"), str)
         ), None)
     if not plugin_version:
         issues.append("youtube-plugin release version missing")
