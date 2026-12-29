@@ -24,9 +24,10 @@ plugins:
     allowDirectPlaylistIds: false
     clients:
       - MUSIC
-      - ANDROID_VR
-      - WEB
-      - WEBEMBEDDED
+      - IOS
+      - MWEB
+      - ANDROID_MUSIC
+      - TVHTML5_SIMPLY
 
 logging:
   request:
