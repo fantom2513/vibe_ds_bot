@@ -86,6 +86,7 @@ class StatusMessage:
     view: "MusicControls | None" = None
     task: asyncio.Task[None] | None = None
     dirty: bool = False
+    text_only: bool = False
     cover_url: str | None = None
     cover: bytes | None = None
 
@@ -276,7 +277,7 @@ class Music(commands.Cog):
                     return
 
                 current = session.current
-                cover_url = current.track.artwork if current else None
+                cover_url = current.track.artwork if current and not status.text_only else None
                 if status.cover_url != cover_url:
                     status.cover_url = cover_url
                     status.cover = await fetch_cover(cover_url)
@@ -296,9 +297,12 @@ class Music(commands.Cog):
                         text.append("Отправьте файл или ссылку заново через /play.")
                     elif session.failed_track.source == "YouTube":
                         text.append("Эта запись YouTube сейчас недоступна. Выберите другую запись через «Поиск».")
-                content = "\n".join(text) or None
                 files = []
-                if current:
+                if current and status.text_only:
+                    text.insert(0, f"{self._playback_state(session)} · **{track_label(current.track)}**")
+                    if session.pending:
+                        text.append(f"Далее · {track_label(session.pending[0])}")
+                elif current:
                     pending = session.pending
                     card = await asyncio.to_thread(
                         player_card, current.track, pending[0] if pending else None,
@@ -309,20 +313,29 @@ class Music(commands.Cog):
                         status.dirty = True
                         continue
                     files.append(card)
-                if status.message is not None:
-                    try:
+                content = "\n".join(text) or None
+                try:
+                    if status.message is None:
+                        status.message = await status.channel.send(
+                            content, files=files, view=view, allowed_mentions=_NO_MENTIONS
+                        )
+                    else:
                         components = {} if view is status.view else {"view": view}
                         await status.message.edit(
                             content=content, attachments=files, allowed_mentions=_NO_MENTIONS, **components
                         )
-                    except discord.NotFound:
-                        status.message = None
-                        status.dirty = True
-                        continue
-                if status.message is None:
-                    status.message = await status.channel.send(
-                        content, files=files, view=view, allowed_mentions=_NO_MENTIONS
-                    )
+                except discord.NotFound:
+                    if status.message is None:
+                        raise
+                    status.message = None
+                    status.dirty = True
+                    continue
+                except discord.Forbidden:
+                    if not files:
+                        raise
+                    status.text_only = True
+                    status.dirty = True
+                    continue
                 if status.view is not None and status.view is not view:
                     status.view.stop()
                 status.view = view

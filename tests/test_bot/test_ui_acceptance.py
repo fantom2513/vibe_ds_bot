@@ -2,6 +2,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import discord
+import pytest
 from discord.ui.view import ViewStore
 
 from src.bot.cogs.music import Music, StatusMessage
@@ -73,3 +75,28 @@ async def test_expired_radio_retry_cannot_replay_discarded_media():
     audio.play.assert_not_awaited()
     assert session.current is None and not session.pending
     assert click.followup.send.await_args.kwargs["ephemeral"]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+async def test_missing_attach_permission_keeps_player_buttons(existing):
+    denied = discord.Forbidden(SimpleNamespace(status=403, reason="Missing Permissions"), "Missing Permissions")
+    cog = Music(Mock(), Mock())
+    session = MusicSession(1)
+    session.enqueue(Track("ref", "Песня", "YouTube", 42, 60000, True))
+    session.start_next()
+    message = SimpleNamespace(edit=AsyncMock())
+    channel = SimpleNamespace(send=AsyncMock(return_value=message))
+    publish = message.edit if existing else channel.send
+    publish.side_effect = [denied, message]
+    status = StatusMessage(channel, message=message if existing else None, dirty=True)
+    await cog._refresh_status(session, status)
+    assert publish.await_count == 2
+    call = publish.await_args
+    assert "Песня" in (call.kwargs["content"] if existing else call.args[0])
+    assert not call.kwargs["attachments" if existing else "files"]
+    assert call.kwargs["view"] is status.view and not status.view.skip.disabled
+    message.edit.side_effect = None
+    status.dirty = True
+    await cog._refresh_status(session, status)
+    assert message.edit.await_args.kwargs["attachments"] == []
+    status.view.stop()
