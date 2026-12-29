@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from scripts import music_vps
+from scripts.vps_config import sync_discord
 from scripts.vps_verify import verified_digest
 
 STATE = Path("current.digest")
@@ -76,8 +77,9 @@ def rollout(digest: str, recheck: Callable[[], None]) -> None:
         raise
 
 
-def deploy_run(run_id: str) -> None:
+def deploy_run(run_id: str, envelope: str) -> None:
     digest = verified_digest(run_id)
+    sync_discord(run_id, envelope)
 
     def recheck() -> None:
         if verified_digest(run_id) != digest:

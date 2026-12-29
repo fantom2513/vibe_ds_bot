@@ -1,4 +1,10 @@
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+from cryptography.fernet import Fernet
 
 import yaml
 
@@ -61,16 +67,48 @@ def test_deploy_workflow_is_restricted_to_trusted_ci_runs():
     }
 
     deploy = workflow["jobs"]["deploy"]
+    assert deploy["needs"] == "prepare"
+    assert workflow["jobs"]["prepare"]["if"] == condition
     assert workflow["permissions"] == {}
     assert deploy["runs-on"] == ["self-hosted", "linux", "x64", "vibe-de"]
     assert deploy["steps"] == [
         {
             "name": "Deploy verified CI run",
-            "env": {"CI_RUN_ID": "${{ github.event.workflow_run.id }}"},
-            "run": 'sudo -n /opt/vibe/deploy-run <<< "$CI_RUN_ID"',
+            "env": {
+                "CI_RUN_ID": "${{ github.event.workflow_run.id }}",
+                "ENVELOPE": "${{ needs.prepare.outputs.envelope }}",
+            },
+            "run": """printf '%s\\n' "$CI_RUN_ID" "$ENVELOPE" | sudo -n /opt/vibe/deploy-run""",
             "shell": "bash",
         }
     ]
+
+
+def test_hosted_step_emits_only_encrypted_config(tmp_path):
+    prepare = yaml.safe_load(WORKFLOW.read_text())["jobs"]["prepare"]
+    assert prepare["runs-on"] == "ubuntu-latest"
+    (step,) = prepare["steps"]
+    key = Fernet.generate_key()
+    output = tmp_path / "output"
+    env = dict(
+        os.environ,
+        GITHUB_OUTPUT=str(output),
+        CI_RUN_ID="123",
+        VIBE_CONFIG_KEY=key.decode(),
+        DISCORD_TOKEN="secret" * 5,
+        DISCORD_GUILD_ID="123456789012345678",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", step["run"]], env=env, capture_output=True, check=True
+    )
+    assert not result.stdout and not result.stderr
+    label, blob = output.read_text().strip().split("=", 1)
+    assert label == "envelope"
+    assert json.loads(Fernet(key).decrypt(blob.encode())) == {
+        "run_id": "123",
+        "guild": env["DISCORD_GUILD_ID"],
+        "token": env["DISCORD_TOKEN"],
+    }
 
 
 def test_ci_exposes_build_digest_only_after_publish():
@@ -95,5 +133,7 @@ def test_sudo_grants_only_argument_free_helper():
     assert "WantedBy=multi-user.target" in unit
     wrapper = (deploy / "vibe-deploy").read_text()
     assert wrapper.startswith("#!/usr/bin/python3 -I\n")
-    assert wrapper.index("os.environ.clear()") < wrapper.index("deploy_run(run_id)")
+    assert wrapper.index("os.environ.clear()") < wrapper.index(
+        "deploy_run(run_id, envelope)"
+    )
     assert "fcntl.LOCK_EX | fcntl.LOCK_NB" in wrapper

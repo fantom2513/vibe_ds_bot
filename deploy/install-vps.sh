@@ -5,6 +5,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID -eq 0 ]]
 for tool in sudo visudo python3 docker systemctl; do command -v "$tool" >/dev/null; done
 docker compose version
+/usr/bin/python3 -I -c 'from cryptography.fernet import Fernet'
 id github-runner
 if id -nG github-runner | grep -qwE 'docker|sudo'; then
     echo 'Review excessive runner privileges before installing.' >&2
@@ -17,7 +18,7 @@ for path in /opt/vibe /etc/sudoers.d/vibe-deploy /etc/systemd/system/vibe-runner
 done
 mkdir -m 0711 /opt/vibe
 install -d -m 0700 /opt/vibe/scripts
-install -m 0600 scripts/{__init__,music_vps,vps_verify,vps_rollout}.py /opt/vibe/scripts/
+install -m 0600 scripts/{__init__,music_vps,vps_verify,vps_config,vps_rollout}.py /opt/vibe/scripts/
 install -m 0600 compose.vps.yaml /opt/vibe/
 install -m 0755 deploy/vibe-deploy /opt/vibe/deploy-run
 install -D -m 0644 deploy/lavalink/application.yml /opt/vibe/deploy/lavalink/application.yml
@@ -26,4 +27,4 @@ install -m 0644 deploy/vibe-runner.service /etc/systemd/system/vibe-runner.servi
 install -m 0440 deploy/vibe.sudoers /etc/sudoers.d/vibe-deploy
 systemctl daemon-reload
 sudo -l -U github-runner
-echo 'Installed. Initialize /opt/vibe/.env before enabling the runner.'
+echo 'Installed. Provision /opt/vibe/deploy.key and GitHub VIBE_CONFIG_KEY before enabling the runner.'

@@ -11,8 +11,12 @@ import time
 from pathlib import Path
 
 
+def validate_discord(guild: str, token: str) -> bool:
+    return bool(re.fullmatch(r"[1-9][0-9]{15,19}", guild) and re.fullmatch(r"[A-Za-z0-9._-]{20,}", token))
+
+
 def init_env(path: Path, guild: str, token: str) -> None:
-    if not re.fullmatch(r"[1-9][0-9]{15,19}", guild) or not re.fullmatch(r"[A-Za-z0-9._-]{20,}", token):
+    if not validate_discord(guild, token):
         raise SystemExit("Invalid guild ID or Discord bot token")
     values = {"DISCORD_GUILD_ID": guild, "DISCORD_TOKEN": token}
     for key in ("POSTGRES_PASSWORD", "API_SECRET_KEY", "JWT_SECRET", "LAVALINK_PASSWORD"):

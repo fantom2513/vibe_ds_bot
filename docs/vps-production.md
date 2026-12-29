@@ -10,7 +10,10 @@ collaborators и разрешения приложений под контрол
 файлы /opt/vibe. Не подключайте недоверенные workflows.
 
 После успешной сборки в main CI публикует digest бота в имени завершающего
-задания. Runner передаёт через stdin только числовой ID запуска. Скрипт root
+задания. В Build & Deploy задание prepare на GitHub-hosted машине без checkout
+шифрует DISCORD_TOKEN и DISCORD_GUILD_ID из GitHub Secrets вместе с ID запуска CI.
+Runner передаёт через stdin ID и зашифрованный пакет Fernet со сроком 15 минут.
+Скрипт root
 обращается к публичному API GitHub до и после pull, а при первом запуске
 также после ожидания Lavalink. Он проверяет workflow
 353457391, репозиторий, push владельца, инициатора повторного запуска, успешный
@@ -22,7 +25,7 @@ collaborators и разрешения приложений под контрол
 
 ## Первичная установка
 
-На Debian нужны Docker с Compose v2, sudo, Python 3.11+ и зарегистрированный,
+На Debian нужны Docker с Compose v2, sudo, Python 3.11+, python3-cryptography и зарегистрированный,
 остановленный runner в /home/github-runner/actions-runner. Работайте как root из
 доверенной копии проверенного коммита в закрытом каталоге root. Не запускайте
 скрипты из каталога, доступного на запись runner. Проверьте владельца /opt и
@@ -32,19 +35,26 @@ collaborators и разрешения приложений под контрол
 ```bash
 bash deploy/install-vps.sh
 cd /opt/vibe
-python3 scripts/music_vps.py init
 sudo -l -U github-runner
-systemd-analyze verify /etc/systemd/system/vibe-runner.service
+```
+
+Для нового сервера создайте Fernet.generate_key() с правами 0600 в
+/opt/vibe/deploy.key и передайте то же значение напрямую в GitHub Secret
+VIBE_CONFIG_KEY по защищённому каналу через stdin gh secret set.
+Не перезаписывайте существующий ключ при обновлении. Проверьте наличие
+секретов DISCORD_TOKEN и DISCORD_GUILD_ID перед включением службы.
+
+```bash
 systemctl enable --now vibe-runner.service
 systemctl is-active vibe-runner.service
 ```
 
-Вводите токен Discord только в скрытое приглашение init. Сохраните резервную
-копию .env отдельно. Включайте службу только после проверки CI ветки и правил
-доступа. Первый подходящий push в main запустит стек. Для уже завершённого CI
-вызовите от root `/opt/vibe/deploy-run <<< 'ЧИСЛОВОЙ_ID_CI'` в Bash.
-Используйте номер CI, не номер Build & Deploy. Не запускайте вторую копию бота.
-Для повторной проверки после ошибки можно повторить весь CI текущего main.
+При первом деплое создаётся закрытый .env со случайными паролями внутренних
+сервисов. Следующие деплои меняют только две настройки Discord. Откат образа
+использует обновлённые настройки. Сохраните резервную копию .env вне Git.
+Старый DATABASE_URL не импортируется, на новом томе создаётся пустая база.
+Не запускайте вторую копию бота. Для обновления секретов или после истечения
+срока пакета повторите все задания Build & Deploy для актуальной main.
 
 ## Эксплуатация
 

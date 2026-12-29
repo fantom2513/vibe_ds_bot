@@ -86,9 +86,19 @@ def test_failed_release(stack, monkeypatch, first, failure):
 def test_recheck_rejects_changed_digest(monkeypatch):
     verify = Mock(side_effect=[NEW, OLD])
     monkeypatch.setattr(v, "verified_digest", verify)
+    monkeypatch.setattr(v, "sync_discord", Mock())
     monkeypatch.setattr(v, "rollout", lambda digest, check: check())
     with pytest.raises(RuntimeError):
-        v.deploy_run("123")
+        v.deploy_run("123", "encrypted")
+
+
+def test_config_applied_only_after_verification(monkeypatch):
+    events = []
+    monkeypatch.setattr(v, "verified_digest", lambda run: events.append(run) or NEW)
+    monkeypatch.setattr(v, "sync_discord", lambda run, blob: events.append((run, blob)))
+    monkeypatch.setattr(v, "rollout", lambda digest, check: events.append(digest))
+    v.deploy_run("123", "encrypted")
+    assert events == ["123", ("123", "encrypted"), NEW]
 
 
 @pytest.mark.parametrize(

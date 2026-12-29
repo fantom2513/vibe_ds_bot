@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    if: >-
+  prepare:
+    if: &trusted >-
       github.repository == 'fantom2513/vibe_ds_bot' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
@@ -22,11 +22,40 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.actor.login == 'fantom2513' &&
       github.triggering_actor == 'fantom2513'
+    runs-on: ubuntu-latest
+    outputs:
+      envelope: ${{ steps.seal.outputs.envelope }}
+    steps:
+      - name: Seal Discord configuration for this CI run
+        id: seal
+        shell: /usr/bin/python3 -I {0}
+        env:
+          CI_RUN_ID: ${{ github.event.workflow_run.id }}
+          VIBE_CONFIG_KEY: ${{ secrets.VIBE_CONFIG_KEY }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
+        run: |
+          import json, os
+          from cryptography.fernet import Fernet
+
+          values = dict(run_id=os.environ["CI_RUN_ID"], guild=os.environ["DISCORD_GUILD_ID"],
+                        token=os.environ["DISCORD_TOKEN"])
+          if not all(values.values()):
+              raise SystemExit("Missing Discord configuration or CI run ID")
+          cipher = Fernet(os.environ["VIBE_CONFIG_KEY"].encode())
+          envelope = cipher.encrypt(json.dumps(values).encode()).decode()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("envelope=" + envelope, file=out)
+
+  deploy:
+    needs: prepare
+    if: *trusted
     runs-on: [self-hosted, linux, x64, vibe-de]
     timeout-minutes: 20
     steps:
       - name: Deploy verified CI run
         env:
           CI_RUN_ID: ${{ github.event.workflow_run.id }}
+          ENVELOPE: ${{ needs.prepare.outputs.envelope }}
         shell: bash
-        run: sudo -n /opt/vibe/deploy-run <<< "$CI_RUN_ID"
+        run: printf '%s\n' "$CI_RUN_ID" "$ENVELOPE" | sudo -n /opt/vibe/deploy-run
