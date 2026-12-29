@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 
-from src.bot.music.sources import Playlist, SourceUnavailable, UnsupportedSource, find_sources, source_lookups
+from src.bot.music.sources import Playlist, SourceUnavailable, UnsupportedSource, find_sources, playlist_options, source_lookups
 
 _YOUTUBE = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 _SOUNDCLOUD = "https://soundcloud.com/artist/recording"
@@ -14,6 +14,37 @@ _BANDCAMP = "https://artist.bandcamp.com/track/recording"
 class Playable:
     source: str
     uri: str | None
+
+
+@pytest.mark.parametrize("link", [
+    "https://www.youtube.com/watch?v=ih0bcf1O3io&list=RDih0bcf1O3io&start_radio=1&t=2620s",
+    "<https://music.youtube.com/watch?list=RDih0bcf1O3io&v=ih0bcf1O3io>",
+    "youtu.be/ih0bcf1O3io?si=abc&list=RDih0bcf1O3io",
+    "https://m.youtube.com/shorts/ih0bcf1O3io?list=RDih0bcf1O3io",
+])
+def test_mixed_playlist_choices_preserve_exact_video(link):
+    assert playlist_options(link) == (
+        "https://www.youtube.com/playlist?list=RDih0bcf1O3io",
+        "https://www.youtube.com/watch?v=ih0bcf1O3io",
+    )
+
+
+@pytest.mark.parametrize("link", [
+    _YOUTUBE, _SOUNDCLOUD, _BANDCAMP, "sample", "a song",
+    f"{_YOUTUBE}&list=bad", f"{_YOUTUBE}&list=RDih0bcf1O3io&list=RDih0bcf1O3io",
+    "https://youtube.com.example.org/watch?v=ih0bcf1O3io&list=RDih0bcf1O3io",
+])
+def test_no_playlist_prompt_for_single_tracks_or_ambiguous_lists(link):
+    assert playlist_options(link) is None
+
+
+@pytest.mark.parametrize("link", [
+    "https://www.youtube.com/playlist?list=PL49CF3715CB9EF31D",
+    "https://soundcloud.com/artist/sets/album",
+    "https://artist.bandcamp.com/album/record",
+])
+def test_collection_without_selected_video(link):
+    assert playlist_options(link) == (link, None)
 
 
 @pytest.mark.parametrize(("input_url", "normalized", "playlist"), [

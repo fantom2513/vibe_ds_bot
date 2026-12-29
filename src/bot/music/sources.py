@@ -157,6 +157,25 @@ def source_lookups(query: str, sample_path: str) -> tuple[Lookup, ...]:
     return (_provider_lookup(url.hostname, url.path, parse_qs(url.query, keep_blank_values=True)),)
 
 
+def playlist_options(query: str) -> tuple[str, str | None] | None:
+    """Return the canonical collection and optional video selected in the link."""
+    try:
+        lookups = source_lookups(query, "")
+    except UnsupportedSource:
+        return None
+    if len(lookups) != 1:
+        return None
+    lookup = lookups[0]
+    if lookup.playlist:
+        return lookup.value, None
+    if lookup.source != "youtube":
+        return None
+    lists = parse_qs(urlsplit(_unwrap_query(query)).query, keep_blank_values=True).get("list", [])
+    if len(lists) != 1 or not _PLAYLIST_ID.fullmatch(lists[0]):
+        return None
+    return f"https://www.youtube.com/playlist?list={lists[0]}", lookup.value
+
+
 def _provider_lookup(host: str, path: str, params: dict[str, list[str]]) -> Lookup:
     if host in _YOUTUBE or host == "youtu.be":
         path = path.rstrip("/")

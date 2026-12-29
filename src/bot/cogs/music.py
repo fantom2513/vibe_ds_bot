@@ -18,11 +18,12 @@ from src.bot.music.lavalink import (
     playable_attempt_id,
 )
 from src.bot.music.media import MediaError, MediaRelay, PreparedMedia
+from src.bot.music.playlist_ui import PlaylistChoice
 from src.bot.music.queue_ui import QueueView
 from src.bot.music.search_ui import SearchChoices, SearchModal
 from src.bot.music.service import MusicService
 from src.bot.music.session import MusicSession, PlaybackAttempt, Track
-from src.bot.music.sources import SourceUnavailable, TrackResults, UnsupportedSource, direct_media_url
+from src.bot.music.sources import SourceUnavailable, TrackResults, UnsupportedSource, direct_media_url, playlist_options
 from src.config.settings import get_settings
 
 if TYPE_CHECKING:
@@ -476,18 +477,46 @@ class Music(commands.Cog):
         if key in self._debug_until:
             trace = PlayTrace(["вложение" if attachment else "ссылка" if url else "поиск"])
             request = replace(request, trace=trace)
+        options = playlist_options(query) if query and url is None else None
+        if options:
+            playlist, video = options
+
+            async def submit(click: discord.Interaction, whole: bool) -> None:
+                async with self.service.locks[request.guild.id]:
+                    _, error = await self._validate(request, click.user)
+                if error:
+                    await click.edit_original_response(content=error)
+                    return
+                await self._start_play(
+                    request, click, playlist if whole or not video else video, next,
+                    playlist_choice=whole,
+                )
+
+            label = "Только этот трек" if video else "Только первый доступный трек"
+            view = PlaylistChoice(interaction.user.id, request.guild.id, label, submit)
+            await interaction.followup.send("Что поставить в очередь?", view=view, ephemeral=True)
+            return
+        await self._start_play(request, interaction, query, next, url=url, attachment=attachment)
+
+    async def _start_play(
+        self, request: SessionRequest, interaction: discord.Interaction, query: str, next_up: bool,
+        *, url: str | None = None, attachment: discord.Attachment | None = None,
+        playlist_choice: bool | None = None,
+    ) -> None:
+        trace = request.trace
         try:
             if attachment is not None or url is not None:
-                message = await self._play_media(request, interaction, url or "", attachment, next_up=next)
+                message = await self._play_media(request, interaction, url or "", attachment, next_up=next_up)
             else:
-                message = await self._play_query(request, interaction, query, next)
-            if trace is None:
-                await interaction.followup.send(message, ephemeral=True, allowed_mentions=_NO_MENTIONS)
-                return
-            reply = await interaction.followup.send(
-                f"{message}\n{trace.report()}", ephemeral=True, wait=True, allowed_mentions=_NO_MENTIONS
-            )
-            if trace.attempt is not None:
+                message = await self._play_query(request, interaction, query, next_up, playlist_choice)
+            content = f"{message}\n{trace.report()}" if trace else message
+            if playlist_choice is not None:
+                reply = await interaction.edit_original_response(content=content, allowed_mentions=_NO_MENTIONS)
+            else:
+                reply = await interaction.followup.send(
+                    content, ephemeral=True, wait=trace is not None, allowed_mentions=_NO_MENTIONS
+                )
+            if trace and trace.attempt is not None:
                 try:
                     await asyncio.wait_for(trace.done.wait(), timeout=12)
                 except TimeoutError:
@@ -498,13 +527,16 @@ class Music(commands.Cog):
                 self._traces.pop(trace.attempt, None)
 
     async def _play_query(
-        self, request: SessionRequest, interaction: discord.Interaction, query: str, next_up: bool
+        self, request: SessionRequest, interaction: discord.Interaction, query: str, next_up: bool,
+        playlist_choice: bool | None = None,
     ) -> str:
         result, message = await self._lookup(query, interaction.user.id, limit=1)
         if request.trace:
             request.trace.steps.append(f"найдено {len(result.tracks)}" if result else "поиск не удался")
         if result is not None:
-            if result.playlist:
+            if result.playlist and not result.tracks:
+                return "В плейлисте нет доступных треков."
+            if result.playlist and playlist_choice is not False:
                 message = await self._import_playlist(request, interaction, result, next_up=next_up)
             elif result.tracks:
                 message = await self._enqueue(request, interaction, result.tracks[0], next_up=next_up)
