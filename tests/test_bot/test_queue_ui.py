@@ -3,6 +3,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import discord
 import pytest
 
 from src.bot.music.queue_ui import QueueView
