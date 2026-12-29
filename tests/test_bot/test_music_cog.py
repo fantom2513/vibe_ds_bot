@@ -85,8 +85,11 @@ async def test_panel_progress_controls_and_search(music_bot):
     session = cog.service.sessions[1]
     status = cog._statuses[session]
     await status.task
-    embed = channel.send.await_args.kwargs["embed"]
-    assert embed.title == "Sky" and embed.thumbnail.url == track.artwork
+    card, = channel.send.await_args.kwargs["files"]
+    assert channel.send.await_args.args[0] is None
+    assert "Night · Sky" in card.description
+    assert status.cover_url == track.artwork
+    assert status.view.volume.label == "Громкость 100%"
     await cog.on_wavelink_track_start(track_event(session.connection, session.current.id))
     await cog._player_connection(session.connection, connected=True, position=500)
     await status.task
@@ -98,7 +101,7 @@ async def test_panel_progress_controls_and_search(music_bot):
         await status.task
         assert status.view is original_view and not original_view.is_finished()
         assert "view" not in panel.edit.await_args.kwargs
-        assert f"0:{boundary // 1000:02}" in panel.edit.await_args.kwargs["embed"].description
+        assert f"0:{boundary // 1000:02}" in panel.edit.await_args.kwargs["attachments"][0].description
     await status.view.repeat.callback(request)
     await status.task
     assert session.repeat_one
@@ -153,7 +156,7 @@ async def test_play_queue_skip_and_late_end_advance_once(music_bot):
 
     request = interaction(guild, room)
     await invoke(bot, "queue", request)
-    listing = request.followup.send.await_args.args[0]
+    listing = str(request.followup.send.await_args.kwargs["view"].to_components())
     assert listing.index("First") < listing.index("Second") < listing.index("Third")
 
     request = interaction(guild, room)
@@ -183,7 +186,7 @@ async def test_play_queue_skip_and_late_end_advance_once(music_bot):
 
     request = interaction(guild, room)
     await invoke(bot, "queue", request)
-    listing = request.followup.send.await_args.args[0]
+    listing = str(request.followup.send.await_args.kwargs["view"].to_components())
     assert "First" not in listing
     assert listing.index("Second") < listing.index("Third")
 
@@ -568,7 +571,7 @@ async def test_playback_source_failure_remains_on_existing_panel_until_next_star
     await cog.on_wavelink_track_start(track_event(guild.voice_client, session.current.id))
     await cog._player_connection(guild.voice_client, connected=True, position=120)
     await status.task
-    assert "Не удалось включить трек" not in panel.edit.await_args.kwargs["content"]
+    assert panel.edit.await_args.kwargs["content"] is None
     text_channel.send.assert_awaited_once()
 
 
@@ -590,9 +593,9 @@ async def test_media_label_omits_duplicate_source_and_signed_url(music_bot, labe
     session = cog.service.sessions[guild.id]
     status = cog._statuses[session]
     await status.task
-    playback = channel.send.await_args.args[0]
+    playback = channel.send.await_args.kwargs["files"][0].description
     await invoke(bot, "queue", request)
-    queue = request.followup.send.await_args.args[0]
+    queue = str(request.followup.send.await_args.kwargs["view"].to_components())
     await cog.on_wavelink_track_stuck(track_event(guild.voice_client, session.current.id))
     await status.task
     failure = panel.edit.await_args.kwargs["content"]
@@ -600,7 +603,7 @@ async def test_media_label_omits_duplicate_source_and_signed_url(music_bot, labe
     assert session.current is None
     for content in (response, playback, queue, failure):
         expected = "Аудиофайл" if label == "HTTPS-аудио" else label
-        assert f"**{expected}**" in content
+        assert expected in content
         assert "HTTPS" not in content
         assert "fixture-token" not in content
 

@@ -18,6 +18,7 @@ from src.bot.music.lavalink import (
     playable_attempt_id,
 )
 from src.bot.music.media import MediaError, MediaRelay, PreparedMedia
+from src.bot.music.player_card import fetch_cover, player_card
 from src.bot.music.playlist_ui import PlaylistChoice
 from src.bot.music.queue_ui import QueueView
 from src.bot.music.search_ui import SearchChoices, SearchModal
@@ -85,27 +86,8 @@ class StatusMessage:
     view: "MusicControls | None" = None
     task: asyncio.Task[None] | None = None
     dirty: bool = False
-
-
-def player_embed(session: MusicSession) -> discord.Embed | None:
-    if session.current is None:
-        return None
-    track = session.current.track
-    embed = discord.Embed(colour=discord.Colour.blurple())
-    if track.artist:
-        embed.title = " ".join(track.artist.split())[:100]
-    if track.artwork:
-        embed.set_thumbnail(url=track.artwork)
-    if track.is_stream:
-        embed.description = "🔴 Прямой эфир"
-    elif track.duration_ms:
-        length = track.duration_ms
-        pos = min(max(session.position_ms, 0), length)
-        filled = 14 * pos // length
-        bar = "━" * filled + "●" + "─" * (14 - filled)
-        embed.description = f"{elapsed(pos)}  {bar}  {elapsed(length)}"
-    embed.set_footer(text=f"Громкость {session.volume}%" + ("  ·  Повтор трека" if session.repeat_one else ""))
-    return embed
+    cover_url: str | None = None
+    cover: bytes | None = None
 
 
 def elapsed(ms: int) -> str:
@@ -139,19 +121,24 @@ class MusicControls(discord.ui.View):
         self.toggle.disabled = self.skip.disabled = self.attempt is None or session.recovery_deadline is not None
 
         self.repeat.disabled = self.toggle.disabled or self.attempt is None or self.attempt.track.is_stream
-        self.repeat.label = "Повтор включён" if session.repeat_one else "Повтор"
+        self.repeat.label = "Повтор ✓" if session.repeat_one else "Повтор"
         self.repeat.style = discord.ButtonStyle.primary if session.repeat_one else discord.ButtonStyle.secondary
+        self.volume.label = f"Громкость {session.volume}%"
         self.volume.disabled = session.recovery_deadline is not None
         self.queue.label = f"Очередь · {len(session.pending)}"
         self.failed = session.failed_track
         if self.attempt or not self.failed or self.failed.source in _TEMPORARY_SOURCES or self.volume.disabled:
             self.remove_item(self.retry)
+        else:
+            self.remove_item(self.toggle)
+            self.remove_item(self.skip)
+            self.remove_item(self.repeat)
 
     @staticmethod
     def control_state(session: MusicSession) -> tuple:
         return (
             session.current.id if session.current else None, session.paused, session.repeat_one,
-            session.recovery_deadline is not None, len(session.pending), id(session.failed_track),
+            session.recovery_deadline is not None, len(session.pending), session.volume, id(session.failed_track),
         )
 
     @discord.ui.button(label="Пауза", style=discord.ButtonStyle.primary, row=0)
@@ -166,11 +153,15 @@ class MusicControls(discord.ui.View):
     async def repeat(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._button(interaction, self.session, self.attempt, "repeat")
 
-    @discord.ui.button(label="Громкость", row=0)
+    @discord.ui.button(label="Громкость", row=1)
     async def volume(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._button(interaction, self.session, None, "volume_menu")
 
-    @discord.ui.button(label="Найти трек", row=1)
+    @discord.ui.button(label="Очередь", style=discord.ButtonStyle.secondary, row=1)
+    async def queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._button(interaction, self.session, None, "queue")
+
+    @discord.ui.button(label="Поиск", row=1)
     async def search(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         request = await self.cog._request(interaction)
         if request is None:
@@ -180,13 +171,10 @@ class MusicControls(discord.ui.View):
             return
         await interaction.response.send_modal(SearchModal(self.cog, self.session))
 
-    @discord.ui.button(label="Попробовать снова", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="Попробовать снова", style=discord.ButtonStyle.primary, row=0)
     async def retry(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._control(interaction, "retry", bound_session=self.session, failed=self.failed)
 
-    @discord.ui.button(label="Очередь", style=discord.ButtonStyle.secondary, row=1)
-    async def queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.cog._button(interaction, self.session, None, "queue")
 
 
 def search_description(track: Track) -> str:
@@ -284,23 +272,22 @@ class Music(commands.Cog):
                     if status.view is not None:
                         status.view.stop()
                     if status.message is not None:
-                        await status.message.edit(content="Музыкальная сессия завершена.", view=None, embed=None)
+                        await status.message.edit(content="Музыкальная сессия завершена.", view=None, attachments=[])
                     return
+
+                current = session.current
+                cover_url = current.track.artwork if current else None
+                if status.cover_url != cover_url:
+                    status.cover_url = cover_url
+                    status.cover = await fetch_cover(cover_url)
+                    if session.current is not current or session.ended:
+                        status.dirty = True
+                        continue
 
                 view = status.view
                 if view is None or view.state != MusicControls.control_state(session):
                     view = MusicControls(self, session)
-                current, pending = session.current, session.pending
-                text = [f"Музыка в <#{session.channel_id}>"]
-                if current is None:
-                    text.append(_NO_TRACK)
-                else:
-                    state = "Связь потеряна ·" if session.recovery_deadline is not None else self._playback_state(session)
-                    text.extend([f"{state} **{track_label(current.track)}**.", f"По заявке <@{current.track.requester_id}>."])
-                if pending:
-                    text.append(f"Следующий трек — **{track_label(pending[0])}**.")
-                else:
-                    text.append("Очередь пуста.")
+                text = [] if current else [_NO_TRACK]
                 if session.recovery_deadline is not None:
                     text.append(_RECOVERING)
                 if session.failed_track is not None:
@@ -308,18 +295,34 @@ class Music(commands.Cog):
                     if session.failed_track.source in _TEMPORARY_SOURCES:
                         text.append("Отправьте файл или ссылку заново через /play.")
                     elif session.failed_track.source == "YouTube":
-                        text.append("Эта запись YouTube сейчас недоступна. Выберите другую запись через «Найти трек».")
-                content = "\n".join(text)
-                embed = player_embed(session)
+                        text.append("Эта запись YouTube сейчас недоступна. Выберите другую запись через «Поиск».")
+                content = "\n".join(text) or None
+                files = []
+                if current:
+                    pending = session.pending
+                    card = await asyncio.to_thread(
+                        player_card, current.track, pending[0] if pending else None,
+                        self._playback_state(session), session.position_ms, status.cover,
+                    )
+                    if session.current is not current or session.ended:
+                        card.close()
+                        status.dirty = True
+                        continue
+                    files.append(card)
                 if status.message is not None:
                     try:
-                        # Keep registered custom IDs live during progress updates.
                         components = {} if view is status.view else {"view": view}
-                        await status.message.edit(content=content, embed=embed, allowed_mentions=_NO_MENTIONS, **components)
+                        await status.message.edit(
+                            content=content, attachments=files, allowed_mentions=_NO_MENTIONS, **components
+                        )
                     except discord.NotFound:
                         status.message = None
+                        status.dirty = True
+                        continue
                 if status.message is None:
-                    status.message = await status.channel.send(content, embed=embed, view=view, allowed_mentions=_NO_MENTIONS)
+                    status.message = await status.channel.send(
+                        content, files=files, view=view, allowed_mentions=_NO_MENTIONS
+                    )
                 if status.view is not None and status.view is not view:
                     status.view.stop()
                 status.view = view
@@ -749,7 +752,7 @@ class Music(commands.Cog):
                     message = _NO_TRACK
                 elif action == "queue":
                     view = QueueView(self, session, interaction.user.id)
-                    message = view.text()
+                    message = None
                 elif action == "volume_menu":
                     view = VolumeControls(self, session)
                     message = f"Громкость для всех · {session.volume}%. Для точной настройки используйте /volume."
@@ -773,7 +776,10 @@ class Music(commands.Cog):
                         message = await self._apply_control(request.guild, session, action, attempt, value)
                     except AudioUnavailable:
                         message = _AUDIO_UNAVAILABLE
-        await interaction.followup.send(message, ephemeral=True, allowed_mentions=_NO_MENTIONS, **({"view": view} if view else {}))
+        if isinstance(view, QueueView):
+            await interaction.followup.send(view=view, ephemeral=True, allowed_mentions=_NO_MENTIONS)
+        else:
+            await interaction.followup.send(message, ephemeral=True, allowed_mentions=_NO_MENTIONS, **({"view": view} if view else {}))
 
     async def _apply_control(
         self, guild: discord.Guild, session: MusicSession, action: str, attempt: PlaybackAttempt | None, value: int
@@ -827,19 +833,6 @@ class Music(commands.Cog):
         if session.current and session.progress_attempt == session.current.id:
             return "Сейчас играет"
         return "Запускаю"
-
-    @staticmethod
-    def _queue_text(session: MusicSession, page: int = 0) -> str:
-        current = session.current
-        pending = session.pending
-        lines = [f"{Music._playback_state(session)} **{track_label(current.track)}**." if current else _NO_TRACK]
-        start = page * QueueView.page_size
-        lines.extend(f"{i}. {track_label(t)}" for i, t in enumerate(pending[start:start + QueueView.page_size], start + 1))
-        if not pending:
-            lines.append("Очередь пуста.")
-        elif len(pending) > QueueView.page_size:
-            lines.append(f"Страница {page + 1} из {(len(pending) - 1) // QueueView.page_size + 1}.")
-        return "\n".join(lines)
 
     async def track_ended(self, guild: discord.Guild, attempt_id: UUID, *, finished: bool = True) -> None:
         async with self.service.locks[guild.id]:
