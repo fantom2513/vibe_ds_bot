@@ -79,10 +79,15 @@ def rollout(digest: str, recheck: Callable[[], None]) -> None:
 
 def deploy_run(run_id: str, envelope: str) -> None:
     digest = verified_digest(run_id)
-    sync_discord(run_id, envelope)
+    bootstrap = not STATE.exists()
+    if bootstrap:
+        # Compose needs the service passwords before it can create the first stack.
+        sync_discord(run_id, envelope)
 
     def recheck() -> None:
         if verified_digest(run_id) != digest:
             raise RuntimeError("Published digest changed during deployment")
+        if not bootstrap:
+            sync_discord(run_id, envelope)
 
     rollout(digest, recheck)

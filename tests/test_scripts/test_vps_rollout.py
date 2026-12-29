@@ -92,7 +92,26 @@ def test_recheck_rejects_changed_digest(monkeypatch):
         v.deploy_run("123", "encrypted")
 
 
-def test_config_applied_only_after_verification(monkeypatch):
+def test_update_syncs_credentials_before_recreating_bot(stack, monkeypatch):
+    v.STATE.write_text(OLD)
+    monkeypatch.setattr(v, "verified_digest", lambda run: NEW)
+    monkeypatch.setattr(v, "sync_discord", lambda run, blob: stack.append((run, "sync", blob)))
+    v.deploy_run("123", "encrypted")
+    assert [entry[1] for entry in stack] == ["pull", "sync", "up", "exec"]
+
+
+def test_existing_config_untouched_when_main_changes(stack, monkeypatch):
+    v.STATE.write_text(OLD)
+    sync = Mock()
+    monkeypatch.setattr(v, "verified_digest", Mock(side_effect=[NEW, OLD]))
+    monkeypatch.setattr(v, "sync_discord", sync)
+    with pytest.raises(RuntimeError, match="changed"):
+        v.deploy_run("123", "encrypted")
+    sync.assert_not_called()
+
+
+def test_config_applied_only_after_verification(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     events = []
     monkeypatch.setattr(v, "verified_digest", lambda run: events.append(run) or NEW)
     monkeypatch.setattr(v, "sync_discord", lambda run, blob: events.append((run, blob)))

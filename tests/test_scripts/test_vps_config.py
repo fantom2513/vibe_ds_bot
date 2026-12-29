@@ -33,10 +33,23 @@ def envelope(tmp_path, monkeypatch):
     return seal
 
 
+def test_replay_cannot_restore_previous_credentials(envelope):
+    stale = envelope({"run_id": RUN_ID, "guild": GUILD, "token": "b" * 30}, age=30)
+    latest = envelope()
+    vps_config.sync_discord(RUN_ID, latest)
+    before = Path(".env").read_bytes()
+    for blob in (stale, latest):
+        with pytest.raises(RuntimeError):
+            vps_config.sync_discord(RUN_ID, blob)
+        assert Path(".env").read_bytes() == before
+
+
 def test_sync_initializes_private_env(envelope):
     vps_config.sync_discord(RUN_ID, envelope())
     path = Path(".env")
-    values = dict(line.split("=", 1) for line in path.read_text().splitlines())
+    header, *lines = path.read_text().splitlines()
+    assert header.startswith("# vibe-config-issued ")
+    values = dict(line.split("=", 1) for line in lines)
     assert values.pop("DISCORD_GUILD_ID") == GUILD
     assert values.pop("DISCORD_TOKEN") == TOKEN
     assert set(values) == SERVICES
@@ -58,7 +71,9 @@ def test_sync_preserves_existing_service_configuration(envelope):
     original = path.read_bytes() + b'# Local settings\r\n\r\nMUSIC_SAMPLE_PATH="/srv/test sounds"'
     path.write_bytes(original)
     vps_config.sync_discord(RUN_ID, envelope())
-    assert path.read_bytes() == original.replace(old_guild.encode(), GUILD.encode()).replace(
+    header, updated = path.read_bytes().split(b"\n", 1)
+    assert header.startswith(b"# vibe-config-issued ")
+    assert updated == original.replace(old_guild.encode(), GUILD.encode()).replace(
         old_token.encode(), TOKEN.encode()
     )
     assert_private(path)

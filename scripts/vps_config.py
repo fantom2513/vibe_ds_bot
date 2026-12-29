@@ -13,6 +13,7 @@ from scripts.music_vps import validate_discord
 
 
 SERVICE_KEYS = ("POSTGRES_PASSWORD", "API_SECRET_KEY", "JWT_SECRET", "LAVALINK_PASSWORD")
+STAMP = "# vibe-config-issued "
 ASSIGNMENT = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)")
 QUOTED_VALUE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1[ \t]*(?:#.*)?""")
 
@@ -26,9 +27,10 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _decrypt(run_id: str, envelope: str) -> dict[str, str]:
+def _decrypt(run_id: str, envelope: str) -> tuple[dict[str, str], int]:
     try:
         cipher = Fernet(Path("deploy.key").read_bytes().strip())
+        issued = cipher.extract_timestamp(envelope.encode("ascii"))
         payload = json.loads(cipher.decrypt(envelope.encode("ascii"), ttl=900), object_pairs_hook=_unique_pairs)
         if (
             not isinstance(payload, dict)
@@ -40,7 +42,7 @@ def _decrypt(run_id: str, envelope: str) -> dict[str, str]:
             raise ValueError
     except (OSError, InvalidToken, ValueError, RecursionError):
         raise RuntimeError("Invalid Discord deployment envelope") from None
-    return {"DISCORD_GUILD_ID": payload["guild"], "DISCORD_TOKEN": payload["token"]}
+    return {"DISCORD_GUILD_ID": payload["guild"], "DISCORD_TOKEN": payload["token"]}, issued
 
 
 def _read_value(raw: str) -> str:
@@ -52,18 +54,24 @@ def _read_value(raw: str) -> str:
     return re.split(r"[ \t]+#", raw, maxsplit=1)[0].strip() if not raw.startswith("#") else ""
 
 
-def _update_config(path: Path, discord: dict[str, str]) -> str:
+def _update_config(path: Path, discord: dict[str, str], issued: int) -> str:
+    header = f"{STAMP}{issued}\n"
     try:
         with path.open(encoding="utf-8", newline="") as file:
             lines = file.readlines()
     except FileNotFoundError:
         service_secrets = {key: secrets.token_hex(32) for key in SERVICE_KEYS}
-        return "".join(f"{key}={value}\n" for key, value in (discord | service_secrets).items())
+        return header + "".join(f"{key}={value}\n" for key, value in (discord | service_secrets).items())
 
     required = {*discord, *SERVICE_KEYS}
     existing = {}
     for index, line in enumerate(lines):
         content = line.rstrip("\r\n")
+        if content.startswith(STAMP):
+            if issued <= int(content.removeprefix(STAMP)):
+                raise ValueError
+            lines[index] = ""
+            continue
         if "\x00" in content:
             raise ValueError
         if not content.strip() or content.lstrip().startswith("#"):
@@ -82,7 +90,7 @@ def _update_config(path: Path, discord: dict[str, str]) -> str:
         raise ValueError
     if not validate_discord(existing["DISCORD_GUILD_ID"], existing["DISCORD_TOKEN"]):
         raise ValueError
-    return "".join(lines)
+    return header + "".join(lines)
 
 
 def _write_config(path: Path, content: str) -> None:
@@ -100,9 +108,9 @@ def _write_config(path: Path, content: str) -> None:
 
 def sync_discord(run_id: str, envelope: str) -> None:
     """Update only Discord credentials in the deployment directory's .env."""
-    discord = _decrypt(run_id, envelope)
+    discord, issued = _decrypt(run_id, envelope)
     path = Path(".env")
     try:
-        _write_config(path, _update_config(path, discord))
+        _write_config(path, _update_config(path, discord, issued))
     except (OSError, ValueError):
         raise RuntimeError("Unable to synchronize deployment .env") from None
