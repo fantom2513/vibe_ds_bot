@@ -339,6 +339,9 @@ class Music(commands.Cog):
             await interaction.response.send_message(_NO_ROOM, ephemeral=True)
             return None
         session = self.service.sessions.get(guild.id)
+        if session is not None and session.debug:
+            await interaction.response.send_message("Выполняется тестовое воспроизведение.", ephemeral=True)
+            return None
         bot_room = self.service.current_room(guild) if session is not None else None
         error = self._room_error(channel, bot_room.id if bot_room is not None else None)
         snapshot = SessionRequest(
@@ -360,6 +363,8 @@ class Music(commands.Cog):
     ) -> tuple[MusicSession | None, str | None]:
         guild = request.guild
         session = self.service.sessions.get(guild.id)
+        if session is not None and session.debug:
+            return session, "Выполняется тестовое воспроизведение."
         if session is not None and not await self.service.synchronize(guild, session):
             session = None
 
@@ -881,7 +886,9 @@ class Music(commands.Cog):
                 self._record(attempt_id, "TrackEnd (loadFailed)", final=False)
                 if trace := self._traces.get(attempt_id):
                     asyncio.get_running_loop().call_later(0.5, trace.done.set)
-                await self.service.track_failed(payload.player.guild, attempt_id, reason="Не удалось загрузить запись")
+                await self.service.track_failed(
+                    payload.player.guild, attempt_id, reason="Не удалось загрузить запись", diagnostic="load_failed",
+                )
             else:
                 finished = payload.reason.casefold() == "finished"
                 session = self.service.sessions.get(payload.player.guild.id)
@@ -903,10 +910,18 @@ class Music(commands.Cog):
         attempt_id = playable_attempt_id(payload.track)
         if attempt_id is not None:
             cause = payload.exception.get("cause") or ""
-            self._record(attempt_id, "AllClientsFailed" if "AllClientsFailed" in cause else "TrackException")
-            reason = _SOURCE_PLAYBACK_FAILED if "AllClientsFailed" in cause else "Ошибка воспроизведения"
+            all_clients_failed = "AllClientsFailed" in cause
+            self._record(attempt_id, "AllClientsFailed" if all_clients_failed else "TrackException")
+            reason = _SOURCE_PLAYBACK_FAILED if all_clients_failed else "Ошибка воспроизведения"
+            error = f"{cause} {payload.exception.get('message') or ''}".casefold()
+            diagnostic = "track_exception"
+            if all_clients_failed:
+                diagnostic = "all_clients_failed"
+            elif any(marker in error for marker in ("unsupported format", "unknown file format", "unsupported audio format")):
+                diagnostic = "unsupported_audio_format"
             await self.service.track_failed(
-                payload.player.guild, attempt_id, retry=payload.exception.get("severity") != "common", reason=reason
+                payload.player.guild, attempt_id, retry=payload.exception.get("severity") != "common", reason=reason,
+                diagnostic=diagnostic,
             )
 
     @commands.Cog.listener()
@@ -916,7 +931,9 @@ class Music(commands.Cog):
         attempt_id = playable_attempt_id(payload.track)
         if attempt_id is not None:
             self._record(attempt_id, "TrackStuck")
-            await self.service.track_failed(payload.player.guild, attempt_id, reason="Воспроизведение зависло")
+            await self.service.track_failed(
+                payload.player.guild, attempt_id, reason="Воспроизведение зависло", diagnostic="track_stuck",
+            )
 
     async def _player_connection(self, player: "wavelink.Player", *, connected: bool, position: int = 0) -> None:
         if player is None or player.guild is None:

@@ -37,6 +37,8 @@ class AudioUnavailable(Exception):
 
 
 class AudioAdapter(Protocol):
+    def is_connected(self) -> bool: ...
+    async def search_provider(self, source: str, query: str, *, limit: int) -> TrackResults: ...
     async def start(self, bot: discord.Client) -> None: ...
     async def close(self) -> None: ...
     async def resolve(self, query: str, requester_id: int, *, limit: int) -> TrackResults: ...
@@ -107,6 +109,17 @@ class LavalinkAudio:
         if self._node.status != wavelink.NodeStatus.CONNECTED or self._node.session_id is None:
             raise AudioUnavailable
         return self._node
+
+    def is_connected(self) -> bool:
+        try:
+            self._connected_node()
+        except AudioUnavailable:
+            return False
+        return True
+
+    async def search_provider(self, source: str, query: str, *, limit: int) -> TrackResults:
+        prefix = {"youtube": "ytsearch", "soundcloud": "scsearch"}[source]
+        return await self._resolve_lookups((Lookup(f"{prefix}:{query}", source),), 0, limit=limit)
 
     async def resolve(self, query: str, requester_id: int, *, limit: int) -> TrackResults:
         return await self._resolve_lookups(source_lookups(query, self._sample_path), requester_id, limit=limit)
@@ -209,13 +222,16 @@ class LavalinkAudio:
         try:
             return await channel.connect(cls=create_player, self_deaf=True, timeout=15)
         except (
-            discord.ClientException, discord.HTTPException, wavelink.WavelinkException, aiohttp.ClientError, TimeoutError
+            discord.ClientException, discord.HTTPException, wavelink.WavelinkException, aiohttp.ClientError, TimeoutError,
+            asyncio.CancelledError,
         ) as exc:
             if created is not None:
                 try:
                     await self.disconnect(guild, created)
                 except AudioUnavailable:
                     logger.warning("Could not clean up the failed music connection for guild %s", guild.id)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise AudioUnavailable from exc
 
     async def disconnect(self, guild: discord.Guild, connection: discord.VoiceProtocol) -> None:

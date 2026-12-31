@@ -34,8 +34,11 @@ class PlaybackAttempt:
 class MusicSession:
     """In-memory queue. Callers serialize transitions for each guild."""
 
-    def __init__(self, channel_id: int) -> None:
+    def __init__(self, channel_id: int, *, debug: bool = False) -> None:
         self.channel_id = channel_id
+        self.debug = debug
+        self.debug_disconnect_failed = False
+        self.debug_failure: tuple[UUID, str] | None = None
         self.room_revision = 0
         self.connection: discord.VoiceProtocol | None = None
         self.idle_task: asyncio.Task[None] | None = None

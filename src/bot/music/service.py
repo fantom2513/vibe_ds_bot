@@ -41,9 +41,10 @@ class MusicService:
         return self._epochs.get(guild_id, 0)
 
     def create(
-        self, guild: discord.Guild, channel: discord.VoiceChannel, connection: discord.VoiceProtocol | None
+        self, guild: discord.Guild, channel: discord.VoiceChannel, connection: discord.VoiceProtocol | None,
+        *, debug: bool = False,
     ) -> MusicSession:
-        session = self.sessions[guild.id] = MusicSession(channel.id)
+        session = self.sessions[guild.id] = MusicSession(channel.id, debug=debug)
         session.connection = connection if connection is not None else guild.voice_client
         session.node_session_id = self.audio.node_session_id(session.connection)
         self.listeners_changed(guild, session, channel)
@@ -59,6 +60,9 @@ class MusicService:
         if room is None:
             await self.end(guild, session, disconnect=False)
             return False
+        if session.debug and (room.id != session.channel_id or not any(not m.bot for m in room.members)):
+            await self.end(guild, session)
+            return False
         if room.id != session.channel_id:
             session.channel_id = room.id
             session.room_revision += 1
@@ -70,6 +74,9 @@ class MusicService:
     def observe_voice_change(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState, session: MusicSession
     ) -> None:
+        if session.debug:
+            # Keep the original room for the check under the guild lock.
+            return
         # Observe the boundary before waiting for the guild lock. Several gateway events
         # may run during a single Lavalink request, and Discord's cached after state is mutable.
         guild = member.guild
@@ -117,10 +124,11 @@ class MusicService:
 
     def remove(self, guild_id: int, session: MusicSession) -> None:
         del self.sessions[guild_id]
-        epoch = self.epoch(guild_id)
-        self._epochs[guild_id] = epoch + 1
-        if self.media is not None:
-            self.media.release((guild_id, epoch))
+        if not session.debug:
+            epoch = self.epoch(guild_id)
+            self._epochs[guild_id] = epoch + 1
+            if self.media is not None:
+                self.media.release((guild_id, epoch))
         self._cancel_idle(session)
         self._finish_recovery(session)
         session.clear()
@@ -132,11 +140,18 @@ class MusicService:
         self.remove(guild.id, session)
         if disconnect and session.connection is not None:
             try:
-                await self.audio.disconnect(guild, session.connection)
-            except AudioUnavailable:
+                async with asyncio.timeout(5 if session.debug else None):
+                    await self.audio.disconnect(guild, session.connection)
+            except (AudioUnavailable, TimeoutError):
+                if session.debug:
+                    session.debug_disconnect_failed = True
                 logger.warning("Could not disconnect music voice client for guild %s", guild.id)
 
     def transport_lost(self, guild: discord.Guild, session: MusicSession) -> None:
+        if session.debug:
+            if session.current is not None:
+                session.debug_failure = session.current.id, "voice_transport_lost"
+            return
         if session.recovery_deadline is not None:
             return
         session.recovery_deadline = self.now() + RECOVERY_TIMEOUT
@@ -209,17 +224,23 @@ class MusicService:
         return True
 
     async def track_failed(
-        self, guild: discord.Guild, attempt_id: UUID, *, retry: bool = True, reason: str = "Ошибка воспроизведения"
+        self, guild: discord.Guild, attempt_id: UUID, *, retry: bool = True, reason: str = "Ошибка воспроизведения",
+        diagnostic: str = "track_exception",
     ) -> None:
         async with self.locks[guild.id]:
             session = self.sessions.get(guild.id)
             attempt = session.current if session is not None else None
+            if session is not None and session.debug and (
+                (attempt is not None and attempt.id == attempt_id)
+                or session.debug_failure == (attempt_id, "load_failed")
+            ):
+                session.debug_failure = attempt_id, diagnostic
             if attempt is None or attempt.id != attempt_id or session.retrying == attempt_id:
                 return
             session.repeat_one = False
             if not await self.synchronize(guild, session):
                 return
-            if not retry or attempt.retried or attempt.track.source_url is None:
+            if session.debug or not retry or attempt.retried or attempt.track.source_url is None:
                 await self._discard_failed(guild, session, attempt, reason)
                 return
             session.retrying = attempt_id
@@ -284,10 +305,11 @@ class MusicService:
         if not recovering:
             try:
                 if replacement is None:
-                    await self.audio.stop(guild)
+                    async with asyncio.timeout(3 if session.debug else None):
+                        await self.audio.stop(guild)
                 else:
                     await self.play_attempt(guild, session, replacement)
-            except AudioUnavailable:
+            except (AudioUnavailable, TimeoutError):
                 self.transport_lost(guild, session)
 
     async def track_ended(self, guild: discord.Guild, session: MusicSession, attempt_id: UUID) -> None:
