@@ -7,6 +7,7 @@ import asyncio
 from uvicorn import Config, Server
 
 from src.api.app import app
+from src.api.debug_tls import music_debug_api
 from src.bot.client import create_bot
 from src.config.settings import get_settings, load_config_yaml
 from src.db import database
@@ -80,7 +81,8 @@ async def main() -> None:
     logger.info("api_started", host=settings.API_HOST, port=settings.API_PORT)
 
     try:
-        await bot.start(settings.DISCORD_TOKEN)
+        async with music_debug_api(bot):
+            await bot.start(settings.DISCORD_TOKEN)
     finally:
         server_task.cancel()
         try:
