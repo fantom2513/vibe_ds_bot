@@ -1,0 +1,51 @@
+name: Test Soundy installer
+on:
+  push:
+    branches: [ci/soundy-installer]
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Run installer in disposable Compose stack
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/install-soundy.sh
+          sudo mkdir /opt/vibe
+          sudo chown "$USER" /opt/vibe
+          cp -r deploy compose.vps.yaml /opt/vibe/
+          installer="$PWD/scripts/ci/install-soundy.sh"
+          cd /opt/vibe
+          mkdir sounds
+          export BOT_DIGEST=$(printf '%064d' 1)
+          echo "$BOT_DIGEST" > current.digest
+          for key in POSTGRES_PASSWORD LAVALINK_PASSWORD DISCORD_TOKEN DISCORD_GUILD_ID API_SECRET_KEY JWT_SECRET; do
+            echo "$key=fixture" >> .env
+          done
+          # Only Python and the internal network are needed for the bot-side checks.
+          sed -i '/^  bot-api:$/,$d' compose.vps.yaml
+          cat >> compose.vps.yaml <<'YAML'
+            bot-api:
+              image: python:3.12-slim
+              command: ['sleep', '600']
+              environment:
+                LAVALINK_PASSWORD: fixture
+              ports:
+                - "127.0.0.1:37461:37461"
+              volumes:
+                - ./certs:/run/vibe-debug:ro
+          volumes:
+            pgdata: {}
+          YAML
+          docker compose -f compose.vps.yaml up -d --no-deps lavalink bot-api
+          before=$(docker compose -f compose.vps.yaml ps -q bot-api)
+          sudo bash "$installer"
+          test "$before" = "$(sudo docker compose -f compose.vps.yaml ps -q bot-api)"
+          sudo grep -q 'certs:/run/vibe-debug:ro' compose.vps.yaml
+          sudo grep -q '37461:37461' compose.vps.yaml
+          sudo docker compose -f compose.vps.yaml down
