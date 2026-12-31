@@ -320,21 +320,23 @@ async def test_slash_commands_and_single_status_controls(rooms):
         await invoke(bot, "play", request, query=title, next=(title == "A3"))
     assert [track.title for track in session.pending] == ["A3", "A2"]
     await status.task
-    assert "Запускаю **A1" in status_message.edit.await_args.kwargs["content"]
+    def card_text():
+        return status_message.edit.await_args.kwargs["attachments"][0].description
+
+    assert "Запускаю · A1" in card_text()
     await confirm_current_track(cog, session)
     await cog._player_connection(session.connection, connected=True, position=0)
-    assert "Запускаю **A1" in cog._queue_text(session)
+    assert "Запускаю · A1" in card_text()
     await cog._player_connection(session.connection, connected=True, position=250)
     await status.task
-    assert "Сейчас играет **A1" in cog._queue_text(session)
-    assert "Сейчас играет **A1 (SoundCloud)**" in status_message.edit.await_args.kwargs["content"]
-    assert "<@42>" in status_message.edit.await_args.kwargs["content"]
-    assert "Следующий трек — **A3 (SoundCloud)**" in status_message.edit.await_args.kwargs["content"]
+    assert "Сейчас играет · A1" in card_text()
+    assert "Далее: A3" in card_text()
+    assert status_message.edit.await_args.kwargs["content"] is None
 
     audio.connect.assert_awaited_once()
     await invoke(bot, "pause", request)
     await status.task
-    assert "На паузе" in status_message.edit.await_args.kwargs["content"]
+    assert "На паузе" in card_text()
     assert status.view.toggle.label == "Продолжить"
     await status.view.toggle.callback(request)
     await status.task
@@ -356,7 +358,7 @@ async def test_slash_commands_and_single_status_controls(rooms):
     await old_view.queue.callback(request)
     request.response.defer.assert_awaited_with(ephemeral=True, thinking=True)
     assert request.followup.send.await_args.kwargs["ephemeral"] is True
-    assert "A3" in request.followup.send.await_args.args[0]
+    assert "A3" in str(request.followup.send.await_args.kwargs["view"].to_components())
     await old_view.skip.callback(request)
     await cog._button(request, old_view.session, old_view.attempt, "skip")
     assert session.current.track.title == "A3"

@@ -11,7 +11,7 @@ def interaction(user_id=1, guild_id=2):
     return SimpleNamespace(
         user=SimpleNamespace(id=user_id), guild=SimpleNamespace(id=guild_id),
         response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock(),
     )
 
 
@@ -32,6 +32,8 @@ async def test_toggle_and_selection_are_author_only_and_single_use():
     view.select._values = ["0"]
     await view.choose(author)
     cog._enqueue.assert_awaited_once_with(request, author, track, next_up=True)
+    author.followup.send.assert_not_awaited()
+    assert author.edit_original_response.await_args.kwargs["content"] == "Добавлено"
     again = interaction()
     await view.choose(again)
     again.response.send_message.assert_awaited_once()
