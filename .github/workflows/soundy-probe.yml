@@ -1,0 +1,61 @@
+name: Soundy compatibility
+on:
+  push:
+    branches: [ci/soundy-matrix]
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Lavalink ${{ matrix.version }} / ${{ matrix.source }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['4.2.2', '4.3.0']
+        source: [soundy]
+        include:
+          - version: '4.2.2'
+            source: baseline
+    env:
+      VERSION: ${{ matrix.version }}
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Prepare Lavalink and frame counter
+        run: |
+          set -euo pipefail
+          image="ghcr.io/lavalink-devs/lavalink:$VERSION"
+          docker pull "$image"
+          docker create --name extract "$image"
+          docker cp extract:/opt/Lavalink/Lavalink.jar .
+          unzip -q Lavalink.jar 'BOOT-INF/lib/*'
+          mkdir -p classes/lavalink-plugins plugins
+          javac --release 17 -proc:none -cp 'BOOT-INF/lib/*' -d classes scripts/ci/Frames.java
+          printf 'name=ci-frames\npath=ci.frames\nversion=1\n' > classes/lavalink-plugins/ci-frames.properties
+          jar cf plugins/ci-frames.jar -C classes .
+          cp deploy/lavalink/application.yml application.yml
+          if [[ "$SOURCE" == soundy ]]; then
+            jar=plugins/soundy-plugin-2.0.0.jar
+            curl -fsSL --retry 2 -o "$jar" https://github.com/lpaiu-cs/soundy-plugin/releases/download/v2.0.0/soundy-plugin-2.0.0.jar
+            echo "a727e0e805ea039a93332d018362423b8a425de9cd18911bc2fca57c9fac326d  $jar" | sha256sum -c -
+            sed -i -e 's/^      soundcloud: true$/      soundcloud: false/' -e '/^plugins:$/a\  soundy:\n    enabled: true' application.yml
+          fi
+          sudo chown 322:322 plugins
+          docker run -d --name probe -p 127.0.0.1:2333:2333 \
+            -e CI_YOUTUBE_ONLY="$([[ "$SOURCE" == baseline ]] && echo true || echo false)" \
+            -e LAVALINK_SERVER_PASSWORD=ci-only -e JAVA_TOOL_OPTIONS="-Xms48m -Xmx192m" \
+            -v "$PWD/application.yml:/opt/Lavalink/application.yml:ro" \
+            -v "$PWD/plugins:/opt/Lavalink/plugins" "$image"
+      - name: Check plugins, search, direct links and decoded frames
+        run: python3 -u scripts/ci/soundy_probe.py
+      - name: Check startup and provider errors
+        if: failure()
+        run: |
+          docker logs probe 2>&1 | grep -Ei 'Exception|Caused by:|ERROR|WARN|Failure|plugin|sign in' | sed -E 's#https?[^ ]+#URL#g;s/[[:alnum:]_-]{40,}/.../g' | cut -c1-245 | tail -50 || true
+      - name: Stop probe
+        if: always()
+        run: docker rm -f probe extract || true
