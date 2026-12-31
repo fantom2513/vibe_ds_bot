@@ -4,6 +4,8 @@ set -euo pipefail
 umask 077
 cd /opt/vibe
 [[ $(id -u) == 0 ]] || { echo 'Run as root'; exit 1; }
+exec 9>>deploy.lock
+flock -n 9 || { echo 'Deployment in progress. Try again later.'; exit 1; }
 export BOT_DIGEST
 BOT_DIGEST=$(cat current.digest)
 [[ $BOT_DIGEST =~ ^[0-9a-f]{64}$ ]]
@@ -52,9 +54,14 @@ restart_node() { dc up -d --no-deps --force-recreate --pull never lavalink; }
 rollback() {
   trap - EXIT INT TERM HUP
   echo "Restoring original configuration from $backup" >&2
-  cp -p "$backup/compose.vps.yaml" "$compose"
-  cp -p "$backup/application.yml" "$config"
-  restart_node || echo 'Check Lavalink manually' >&2
+  restored=1
+  cp -p "$backup/compose.vps.yaml" "$compose" || restored=0
+  cp -p "$backup/application.yml" "$config" || restored=0
+  if (( restored )); then
+    restart_node || echo 'Check Lavalink manually' >&2
+  else
+    echo "Manual recovery required from $backup" >&2
+  fi
   exit 1
 }
 trap rollback EXIT

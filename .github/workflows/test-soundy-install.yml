@@ -44,7 +44,16 @@ jobs:
           YAML
           docker compose -f compose.vps.yaml up -d --no-deps lavalink bot-api
           before=$(docker compose -f compose.vps.yaml ps -q bot-api)
-          sudo bash "$installer"
+          cp compose.vps.yaml original.yaml
+          cp deploy/lavalink/application.yml original-app.yml
+          # Force failure immediately after replacing the running node.
+          sed '/^restart_node$/a exit 42' "$installer" > fail.sh
+          if sudo bash fail.sh >rollback.log 2>&1; then exit 1; fi
+          grep 'Restoring original configuration' rollback.log
+          sudo cmp original.yaml compose.vps.yaml
+          sudo cmp original-app.yml deploy/lavalink/application.yml
+          test "$before" = "$(sudo docker compose -f compose.vps.yaml ps -q bot-api)"
+          sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$installer"
           test "$before" = "$(sudo docker compose -f compose.vps.yaml ps -q bot-api)"
           sudo grep -q 'certs:/run/vibe-debug:ro' compose.vps.yaml
           sudo grep -q '37461:37461' compose.vps.yaml
